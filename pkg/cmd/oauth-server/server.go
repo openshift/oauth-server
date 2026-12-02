@@ -34,7 +34,8 @@ import (
 // RunOsinServer starts a server that is based on the osin and kubernetes/apiserver frameworks.
 //
 // AuditOptions could be changed into a general options solution.
-func RunOsinServer(ctx context.Context, osinConfig *osinv1.OsinServerConfig, audit *options.AuditOptions) error {
+// configPath is the file the hot reloader watches for oauthConfig changes.
+func RunOsinServer(ctx context.Context, configPath string, osinConfig *osinv1.OsinServerConfig, audit *options.AuditOptions) error {
 	if osinConfig == nil {
 		return errors.New("osin server requires non-empty oauthConfig")
 	}
@@ -48,6 +49,10 @@ func RunOsinServer(ctx context.Context, osinConfig *osinv1.OsinServerConfig, aud
 	if err != nil {
 		return err
 	}
+
+	// the chain is built and the swappable handler installed by New, so the
+	// reloader can start against the serving generation
+	go oauthserver.NewConfigReloader(configPath, oauthServerConfig.ExtraOAuthConfig.Process, oauthServerConfig, osinConfig).Run(ctx)
 
 	return oauthServer.GenericAPIServer.PrepareRun().RunWithContext(ctx)
 }

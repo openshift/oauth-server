@@ -92,11 +92,11 @@ func (c *OAuthServerConfig) WithOAuth(handler http.Handler) (http.Handler, error
 	mux.Handle("/", handler)
 
 	combinedOAuthClientGetter := oauthserviceaccountclient.NewServiceAccountOAuthClientGetter(
-		c.ExtraOAuthConfig.KubeClient.CoreV1(),
-		c.ExtraOAuthConfig.KubeClient.CoreV1(),
-		c.ExtraOAuthConfig.EventsClient,
-		c.ExtraOAuthConfig.RouteClient,
-		c.ExtraOAuthConfig.OAuthClientClient,
+		c.ExtraOAuthConfig.Process.KubeClient.CoreV1(),
+		c.ExtraOAuthConfig.Process.KubeClient.CoreV1(),
+		c.ExtraOAuthConfig.Process.EventsClient,
+		c.ExtraOAuthConfig.Process.RouteClient,
+		c.ExtraOAuthConfig.Process.OAuthClientClient,
 		oauthapi.GrantHandlerType(c.ExtraOAuthConfig.Options.GrantConfig.ServiceAccountMethod),
 	)
 
@@ -115,10 +115,10 @@ func (c *OAuthServerConfig) WithOAuth(handler http.Handler) (http.Handler, error
 		tokentimeout = int32(timeout.Seconds())
 	}
 	storage := registrystorage.New(
-		c.ExtraOAuthConfig.OAuthAccessTokenClient,
-		c.ExtraOAuthConfig.OAuthAuthorizeTokenClient,
+		c.ExtraOAuthConfig.Process.OAuthAccessTokenClient,
+		c.ExtraOAuthConfig.Process.OAuthAuthorizeTokenClient,
 		combinedOAuthClientGetter,
-		c.ExtraOAuthConfig.TokenReviewClient,
+		c.ExtraOAuthConfig.Process.TokenReviewClient,
 		tokentimeout,
 	)
 	config := osinserver.NewDefaultServerConfig()
@@ -129,8 +129,8 @@ func (c *OAuthServerConfig) WithOAuth(handler http.Handler) (http.Handler, error
 		config.AccessExpiration = accessExpiration
 	}
 
-	grantChecker := registry.NewClientAuthorizationGrantChecker(c.ExtraOAuthConfig.OAuthClientAuthorizationClient)
-	grantHandler, err := c.getGrantHandler(mux, authRequestHandler, combinedOAuthClientGetter, c.ExtraOAuthConfig.OAuthClientAuthorizationClient)
+	grantChecker := registry.NewClientAuthorizationGrantChecker(c.ExtraOAuthConfig.Process.OAuthClientAuthorizationClient)
+	grantHandler, err := c.getGrantHandler(mux, authRequestHandler, combinedOAuthClientGetter, c.ExtraOAuthConfig.Process.OAuthClientAuthorizationClient)
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +163,7 @@ func (c *OAuthServerConfig) WithOAuth(handler http.Handler) (http.Handler, error
 		loginURL = c.ExtraOAuthConfig.Options.MasterPublicURL
 	}
 
-	tokenRequestEndpoints := tokenrequest.NewTokenRequest(loginURL, openShiftLogoutPrefix, c.getOsinOAuthClient, c.ExtraOAuthConfig.OAuthAccessTokenClient, c.getCSRF())
+	tokenRequestEndpoints := tokenrequest.NewTokenRequest(loginURL, openShiftLogoutPrefix, c.getOsinOAuthClient, c.ExtraOAuthConfig.Process.OAuthAccessTokenClient, c.getCSRF())
 	tokenRequestEndpoints.Install(mux, oauthdiscovery.OpenShiftOAuthAPIPrefix)
 
 	if session := c.ExtraOAuthConfig.SessionAuth; session != nil {
@@ -175,7 +175,7 @@ func (c *OAuthServerConfig) WithOAuth(handler http.Handler) (http.Handler, error
 }
 
 func (c *OAuthServerConfig) getOsinOAuthClient() (*osincli.Client, error) {
-	browserClient, err := c.ExtraOAuthConfig.OAuthClientClient.Get(context.TODO(), openShiftBrowserClientID, metav1.GetOptions{})
+	browserClient, err := c.ExtraOAuthConfig.Process.OAuthClientClient.Get(context.TODO(), openShiftBrowserClientID, metav1.GetOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -315,12 +315,12 @@ func (c *OAuthServerConfig) getAuthenticationHandler(mux oauthserver.Mux, errorH
 
 	for _, identityProvider := range c.ExtraOAuthConfig.Options.IdentityProviders {
 		identityMapper, err := newIdentityUserMapperWithGroups(
-			c.ExtraOAuthConfig.IdentityClient,
-			c.ExtraOAuthConfig.UserClient,
-			c.ExtraOAuthConfig.GroupInformer,
-			c.ExtraOAuthConfig.GroupClient,
-			c.ExtraOAuthConfig.GroupLister,
-			c.ExtraOAuthConfig.UserIdentityMappingClient,
+			c.ExtraOAuthConfig.Process.IdentityClient,
+			c.ExtraOAuthConfig.Process.UserClient,
+			c.ExtraOAuthConfig.Process.GroupInformer,
+			c.ExtraOAuthConfig.Process.GroupClient,
+			c.ExtraOAuthConfig.Process.GroupLister,
+			c.ExtraOAuthConfig.Process.UserIdentityMappingClient,
 			identitymapper.MappingMethodType(identityProvider.MappingMethod),
 		)
 		if err != nil {
@@ -445,7 +445,7 @@ func (c *OAuthServerConfig) getAuthenticationHandler(mux oauthserver.Mux, errorH
 
 	// the bootstrap user IDP is always set as the first one when sessions are enabled
 	if c.ExtraOAuthConfig.Options.SessionConfig != nil {
-		selectProvider = selectprovider.NewBootstrapSelectProvider(selectProvider, c.ExtraOAuthConfig.BootstrapUserDataGetter)
+		selectProvider = selectprovider.NewBootstrapSelectProvider(selectProvider, c.ExtraOAuthConfig.Process.BootstrapUserDataGetter)
 	}
 
 	authHandler := handlers.NewUnionAuthenticationHandler(challengers, redirectors, errorHandler, selectProvider)
@@ -531,12 +531,12 @@ func (c *OAuthServerConfig) getOAuthProvider(identityProvider osinv1.IdentityPro
 
 func (c *OAuthServerConfig) getPasswordAuthenticator(identityProvider osinv1.IdentityProvider) (openshiftauthenticator.PasswordAuthenticator, error) {
 	identityMapper, err := newIdentityUserMapperWithGroups(
-		c.ExtraOAuthConfig.IdentityClient,
-		c.ExtraOAuthConfig.UserClient,
-		c.ExtraOAuthConfig.GroupInformer,
-		c.ExtraOAuthConfig.GroupClient,
-		c.ExtraOAuthConfig.GroupLister,
-		c.ExtraOAuthConfig.UserIdentityMappingClient,
+		c.ExtraOAuthConfig.Process.IdentityClient,
+		c.ExtraOAuthConfig.Process.UserClient,
+		c.ExtraOAuthConfig.Process.GroupInformer,
+		c.ExtraOAuthConfig.Process.GroupClient,
+		c.ExtraOAuthConfig.Process.GroupLister,
+		c.ExtraOAuthConfig.Process.UserIdentityMappingClient,
 		identitymapper.MappingMethodType(identityProvider.MappingMethod),
 	)
 	if err != nil {
@@ -611,7 +611,7 @@ func (c *OAuthServerConfig) getPasswordAuthenticator(identityProvider osinv1.Ide
 		return keystonepassword.New(identityProvider.Name, connectionInfo.URL, transport, provider.DomainName, identityMapper, provider.UseKeystoneIdentity), nil
 
 	case *config.BootstrapIdentityProvider:
-		return bootstrap.New(c.ExtraOAuthConfig.BootstrapUserDataGetter), nil
+		return bootstrap.New(c.ExtraOAuthConfig.Process.BootstrapUserDataGetter), nil
 
 	default:
 		return nil, fmt.Errorf("No password auth found that matches %v.  The OAuth server cannot start!", identityProvider)
@@ -639,12 +639,12 @@ func (c *OAuthServerConfig) getAuthenticationRequestHandler() (authenticator.Req
 
 	for _, identityProvider := range c.ExtraOAuthConfig.Options.IdentityProviders {
 		identityMapper, err := newIdentityUserMapperWithGroups(
-			c.ExtraOAuthConfig.IdentityClient,
-			c.ExtraOAuthConfig.UserClient,
-			c.ExtraOAuthConfig.GroupInformer,
-			c.ExtraOAuthConfig.GroupClient,
-			c.ExtraOAuthConfig.GroupLister,
-			c.ExtraOAuthConfig.UserIdentityMappingClient,
+			c.ExtraOAuthConfig.Process.IdentityClient,
+			c.ExtraOAuthConfig.Process.UserClient,
+			c.ExtraOAuthConfig.Process.GroupInformer,
+			c.ExtraOAuthConfig.Process.GroupClient,
+			c.ExtraOAuthConfig.Process.GroupLister,
+			c.ExtraOAuthConfig.Process.UserIdentityMappingClient,
 			identitymapper.MappingMethodType(identityProvider.MappingMethod),
 		)
 		if err != nil {

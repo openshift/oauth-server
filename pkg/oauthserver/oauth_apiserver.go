@@ -51,20 +51,6 @@ func init() {
 // TODO we need to switch the oauth server to an external type, but that can be done after we get our externally facing flag values fixed
 // TODO remaining bits involve the session file, LDAP util code, validation, ...
 func NewOAuthServerConfig(oauthConfig osinv1.OAuthConfig, userClientConfig *rest.Config, genericConfig *genericapiserver.RecommendedConfig) (*OAuthServerConfig, error) {
-	// TODO: there is probably some better way to do this
-	decoder := codecs.UniversalDecoder(osinv1.GroupVersion)
-	for i, idp := range oauthConfig.IdentityProviders {
-		if idp.Provider.Object != nil {
-			// depending on how you get here, the IDP objects may or may not be filled out
-			break
-		}
-		idpObject, err := runtime.Decode(decoder, idp.Provider.Raw)
-		if err != nil {
-			return nil, err
-		}
-		oauthConfig.IdentityProviders[i].Provider.Object = idpObject
-	}
-
 	// this leaves the embedded OAuth server code path alone
 	if genericConfig == nil {
 		genericConfig = genericapiserver.NewRecommendedConfig(codecs)
@@ -72,6 +58,31 @@ func NewOAuthServerConfig(oauthConfig osinv1.OAuthConfig, userClientConfig *rest
 
 	genericConfig.LoopbackClientConfig = userClientConfig
 
+	deps, err := NewOAuthProcessDependencies(userClientConfig)
+	if err != nil {
+		return nil, err
+	}
+
+	extra, err := newExtraOAuthConfig(deps, oauthConfig)
+	if err != nil {
+		return nil, err
+	}
+
+	ret := &OAuthServerConfig{
+		GenericConfig:    genericConfig,
+		ExtraOAuthConfig: *extra,
+	}
+
+	genericConfig.BuildHandlerChainFunc = ret.buildHandlerChainForOAuth
+
+	return ret, nil
+}
+
+// NewOAuthProcessDependencies builds the state that lives for the lifetime of
+// the process and must survive an oauthConfig reload: the API clients, the
+// shared user-group informer, and the bootstrap user data getter. Create it
+// once and share it with every configuration generation.
+func NewOAuthProcessDependencies(userClientConfig *rest.Config) (*OAuthProcessDependencies, error) {
 	userClient, err := userclient.NewForConfig(userClientConfig)
 	if err != nil {
 		return nil, err
@@ -95,11 +106,63 @@ func NewOAuthServerConfig(oauthConfig osinv1.OAuthConfig, userClientConfig *rest
 
 	bootstrapUserDataGetter := bootstrap.NewBootstrapUserDataGetter(kubeClient.CoreV1(), kubeClient.CoreV1())
 
+	userInformer := userinformer.NewSharedInformerFactory(userClient, time.Second*30)
+	if err := userInformer.User().V1().Groups().Informer().AddIndexers(cache.Indexers{
+		usercache.ByUserIndexName: usercache.ByUserIndexKeys,
+	}); err != nil {
+		return nil, err
+	}
+
+	return &OAuthProcessDependencies{
+		KubeClient:                     kubeClient,
+		EventsClient:                   eventsClient.Events(""),
+		RouteClient:                    routeClient,
+		UserClient:                     userClient.UserV1().Users(),
+		GroupClient:                    userClient.UserV1().Groups(),
+		GroupLister:                    userInformer.User().V1().Groups().Lister(),
+		GroupInformer:                  userInformer.User().V1().Groups(),
+		IdentityClient:                 userClient.UserV1().Identities(),
+		UserIdentityMappingClient:      userClient.UserV1().UserIdentityMappings(),
+		OAuthAccessTokenClient:         oauthClient.OAuthAccessTokens(),
+		OAuthAuthorizeTokenClient:      oauthClient.OAuthAuthorizeTokens(),
+		OAuthClientClient:              oauthClient.OAuthClients(),
+		OAuthClientAuthorizationClient: oauthClient.OAuthClientAuthorizations(),
+		BootstrapUserDataGetter:        bootstrapUserDataGetter,
+		TokenReviewClient:              kubeClient.AuthenticationV1().TokenReviews(),
+
+		postStartHooks: map[string]genericapiserver.PostStartHookFunc{
+			"openshift.io-StartUserInformer": func(ctx genericapiserver.PostStartHookContext) error {
+				go userInformer.Start(ctx.Done())
+				return nil
+			},
+		},
+	}, nil
+}
+
+// newExtraOAuthConfig builds the config-lifetime half of the server state
+// from a decoded oauthConfig on top of shared process dependencies. It is the
+// re-entry point of a reload: every error here must reject the new
+// configuration, not the process.
+func newExtraOAuthConfig(deps *OAuthProcessDependencies, oauthConfig osinv1.OAuthConfig) (*ExtraOAuthConfig, error) {
+	// TODO: there is probably some better way to do this
+	decoder := codecs.UniversalDecoder(osinv1.GroupVersion)
+	for i, idp := range oauthConfig.IdentityProviders {
+		if idp.Provider.Object != nil {
+			// depending on how you get here, the IDP objects may or may not be filled out
+			break
+		}
+		idpObject, err := runtime.Decode(decoder, idp.Provider.Raw)
+		if err != nil {
+			return nil, err
+		}
+		oauthConfig.IdentityProviders[i].Provider.Object = idpObject
+	}
+
 	var sessionAuth session.SessionAuthenticator
 	if oauthConfig.SessionConfig != nil {
 		// TODO we really need to enforce HTTPS always
 		secure := isHTTPS(oauthConfig.MasterPublicURL)
-		auth, err := buildSessionAuth(secure, oauthConfig.SessionConfig, bootstrapUserDataGetter)
+		auth, err := buildSessionAuth(secure, oauthConfig.SessionConfig, deps.BootstrapUserDataGetter)
 		if err != nil {
 			return nil, err
 		}
@@ -109,7 +172,7 @@ func NewOAuthServerConfig(oauthConfig osinv1.OAuthConfig, userClientConfig *rest
 		// we dynamically enable or disable its UI based on the backing secret
 		// this must be the first IDP to make sure that it can handle basic auth challenges first
 		// this mostly avoids weird cases with the allow all IDP
-		if bootstrapUserEnabled, err := bootstrapUserDataGetter.IsEnabled(); err != nil {
+		if bootstrapUserEnabled, err := deps.BootstrapUserDataGetter.IsEnabled(); err != nil {
 			return nil, err
 		} else if bootstrapUserEnabled {
 			oauthConfig.IdentityProviders = append(
@@ -145,50 +208,17 @@ func NewOAuthServerConfig(oauthConfig osinv1.OAuthConfig, userClientConfig *rest
 		}
 	}
 
-	userInformer := userinformer.NewSharedInformerFactory(userClient, time.Second*30)
-	if err := userInformer.User().V1().Groups().Informer().AddIndexers(cache.Indexers{
-		usercache.ByUserIndexName: usercache.ByUserIndexKeys,
-	}); err != nil {
+	extra := &ExtraOAuthConfig{
+		Process:     deps,
+		Options:     oauthConfig,
+		SessionAuth: sessionAuth,
+	}
+
+	if err := configureTransport(extra, oauthConfig.ProxyTrustedCA); err != nil {
 		return nil, err
 	}
 
-	ret := &OAuthServerConfig{
-		GenericConfig: genericConfig,
-		ExtraOAuthConfig: ExtraOAuthConfig{
-			Options:                        oauthConfig,
-			KubeClient:                     kubeClient,
-			EventsClient:                   eventsClient.Events(""),
-			RouteClient:                    routeClient,
-			UserClient:                     userClient.UserV1().Users(),
-			GroupClient:                    userClient.UserV1().Groups(),
-			GroupLister:                    userInformer.User().V1().Groups().Lister(),
-			GroupInformer:                  userInformer.User().V1().Groups(),
-			IdentityClient:                 userClient.UserV1().Identities(),
-			UserIdentityMappingClient:      userClient.UserV1().UserIdentityMappings(),
-			OAuthAccessTokenClient:         oauthClient.OAuthAccessTokens(),
-			OAuthAuthorizeTokenClient:      oauthClient.OAuthAuthorizeTokens(),
-			OAuthClientClient:              oauthClient.OAuthClients(),
-			OAuthClientAuthorizationClient: oauthClient.OAuthClientAuthorizations(),
-			SessionAuth:                    sessionAuth,
-			BootstrapUserDataGetter:        bootstrapUserDataGetter,
-			TokenReviewClient:              kubeClient.AuthenticationV1().TokenReviews(),
-
-			postStartHooks: map[string]genericapiserver.PostStartHookFunc{
-				"openshift.io-StartUserInformer": func(ctx genericapiserver.PostStartHookContext) error {
-					go userInformer.Start(ctx.Done())
-					return nil
-				},
-			},
-		},
-	}
-
-	if err := configureTransport(&ret.ExtraOAuthConfig, oauthConfig.ProxyTrustedCA); err != nil {
-		return nil, err
-	}
-
-	genericConfig.BuildHandlerChainFunc = ret.buildHandlerChainForOAuth
-
-	return ret, nil
+	return extra, nil
 }
 
 func buildSessionAuth(secure bool, config *osinv1.SessionConfig, getter bootstrap.BootstrapUserDataGetter) (session.SessionAuthenticator, error) {
@@ -257,9 +287,11 @@ func isRequestHeaderSetAsChallenger(providers []osinv1.IdentityProvider) bool {
 	return false
 }
 
-type ExtraOAuthConfig struct {
-	Options osinv1.OAuthConfig
-
+// OAuthProcessDependencies holds state that lives for the lifetime of the
+// process and must survive an oauthConfig reload. A configuration rebuild
+// reuses it as-is: rebuilding any field here would drop the shared informer
+// cache or duplicate API clients.
+type OAuthProcessDependencies struct {
 	// KubeClient is kubeclient with enough permission for the auth API
 	KubeClient kclientset.Interface
 
@@ -282,11 +314,27 @@ type ExtraOAuthConfig struct {
 	OAuthClientClient              oauthclient.OAuthClientInterface
 	OAuthClientAuthorizationClient oauthclient.OAuthClientAuthorizationInterface
 
-	SessionAuth session.SessionAuthenticator
-
 	BootstrapUserDataGetter bootstrap.BootstrapUserDataGetter
 	TokenReviewClient       authenticationv1client.TokenReviewInterface
 
+	postStartHooks map[string]genericapiserver.PostStartHookFunc
+}
+
+// ExtraOAuthConfig holds the config-lifetime half of the server state. Every
+// field is rebuilt from a decoded oauthConfig when the configuration reloads,
+// so no field here may own process-lifetime state.
+type ExtraOAuthConfig struct {
+	// Process holds the shared process dependencies. It is never rebuilt by a
+	// configuration reload.
+	Process *OAuthProcessDependencies
+
+	Options osinv1.OAuthConfig
+
+	SessionAuth session.SessionAuthenticator
+
+	// postStartHooks holds the hooks owned by the current configuration
+	// generation. The proxy CA watcher is one: it is rebuilt when
+	// proxyTrustedCA changes.
 	postStartHooks map[string]genericapiserver.PostStartHookFunc
 
 	// transportBuilderFunc creates an http.RoundTripper for outbound IdP requests.
@@ -309,7 +357,7 @@ func configureTransport(config *ExtraOAuthConfig, proxyCAFile string) error {
 	config.transportBuilderFunc = func(ca, certFile, keyFile string) (http.RoundTripper, error) {
 		return newDynamicCARoundTripper(proxyCAContent, ca, certFile, keyFile)
 	}
-	config.postStartHooks["openshift.io-StartProxyCAWatcher"] = func(ctx genericapiserver.PostStartHookContext) error {
+	config.postStartHooks[proxyCAWatcherHookName] = func(ctx genericapiserver.PostStartHookContext) error {
 		go proxyCAContent.Run(ctx, 1)
 		return nil
 	}
@@ -319,6 +367,20 @@ func configureTransport(config *ExtraOAuthConfig, proxyCAFile string) error {
 type OAuthServerConfig struct {
 	GenericConfig    *genericapiserver.RecommendedConfig
 	ExtraOAuthConfig ExtraOAuthConfig
+
+	// oauthHandler holds the swappable OAuth endpoint handler. It is set by
+	// buildHandlerChainForOAuth and survives a configuration reload, because
+	// the surrounding handler chain is process-lifetime.
+	oauthHandler *swappableHandler
+
+	// startingHandler is the handler the generic API server passes to the
+	// OAuth chain. A reload rebuilds the OAuth mux around it.
+	startingHandler http.Handler
+
+	// preservedHeaders is the shared header holder of the chain. It is
+	// process-lifetime and a reload updates it in place, because the Preserve
+	// and Restore middlewares sit outside the swappable OAuth handler.
+	preservedHeaders *headers.PreservedHeaders
 }
 
 // OAuthServer serves non-API endpoints for openshift.
@@ -366,25 +428,43 @@ func (c completedOAuthConfig) New(delegationTarget genericapiserver.DelegationTa
 		}
 	}
 
+	for hookname, hook := range c.ExtraOAuthConfig.Process.postStartHooks {
+		if err := s.GenericAPIServer.AddPostStartHook(hookname, hook); err != nil {
+			return nil, err
+		}
+	}
+
 	return s, nil
 }
 
 func (c *OAuthServerConfig) buildHandlerChainForOAuth(startingHandler http.Handler, genericConfig *genericapiserver.Config) http.Handler {
 	// add OAuth handlers on top of the generic API server handlers
-	handler, err := c.WithOAuth(startingHandler)
+	oauthHandler, err := c.WithOAuth(startingHandler)
 	if err != nil {
 		// the existing errors all cause the OAuth server to die anyway
 		panic(err)
 	}
 
+	// the OAuth endpoints are config-lifetime: the holder lets a reload swap
+	// them without rebuilding the surrounding chain
+	c.startingHandler = startingHandler
+	c.oauthHandler = &swappableHandler{handler: oauthHandler}
+	handler := http.Handler(c.oauthHandler)
+
+	// the header holder is process-lifetime and shared with the reloader:
+	// the Preserve and Restore middlewares sit outside the swappable OAuth
+	// handler, so a reload updates the list in place instead of rebuilding
+	// the chain around them
+	c.preservedHeaders = headers.NewPreservedHeaders(c.ExtraOAuthConfig.Options)
+
 	// restore the Authorization and any extra provider headers
-	handler = headers.WithRestoreOAuthHeaders(handler, c.ExtraOAuthConfig.Options)
+	handler = c.preservedHeaders.WithRestore(handler)
 
 	// this is the normal kube handler chain
 	handler = genericapiserver.DefaultBuildHandlerChain(handler, genericConfig)
 
 	// store a copy of the Authorization and any extra provider headers for later use
-	handler = headers.WithPreserveOAuthHeaders(handler, c.ExtraOAuthConfig.Options)
+	handler = c.preservedHeaders.WithPreserve(handler)
 
 	// protected endpoints should not be cached
 	handler = headers.WithStandardHeaders(handler)

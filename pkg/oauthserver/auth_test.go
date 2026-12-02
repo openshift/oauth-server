@@ -117,11 +117,13 @@ func TestWithOAuth_loginProviders(t *testing.T) {
 
 	oauthServerConfig := oauthserver.OAuthServerConfig{
 		ExtraOAuthConfig: oauthserver.ExtraOAuthConfig{
-			KubeClient:              kubeClient,
-			OAuthClientClient:       oauthClient,
-			BootstrapUserDataGetter: kubeAdminIDP,
-			GroupInformer:           informer.User().V1().Groups(),
-			SessionAuth:             session.NewAuthenticator(nil, 10*time.Minute),
+			Process: &oauthserver.OAuthProcessDependencies{
+				KubeClient:              kubeClient,
+				OAuthClientClient:       oauthClient,
+				BootstrapUserDataGetter: kubeAdminIDP,
+				GroupInformer:           informer.User().V1().Groups(),
+			},
+			SessionAuth: session.NewAuthenticator(nil, 10*time.Minute),
 		},
 	}
 

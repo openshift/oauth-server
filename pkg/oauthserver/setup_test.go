@@ -96,11 +96,13 @@ func setup(t *testing.T) http.Handler {
 
 	oauthServerConfig := oauthserver.OAuthServerConfig{
 		ExtraOAuthConfig: oauthserver.ExtraOAuthConfig{
-			KubeClient:              kubeClient,
-			OAuthClientClient:       oauthClient,
-			Options:                 opts,
-			BootstrapUserDataGetter: kubeAdminIDP,
-			GroupInformer:           informer.User().V1().Groups(),
+			Process: &oauthserver.OAuthProcessDependencies{
+				KubeClient:              kubeClient,
+				OAuthClientClient:       oauthClient,
+				BootstrapUserDataGetter: kubeAdminIDP,
+				GroupInformer:           informer.User().V1().Groups(),
+			},
+			Options: opts,
 		},
 	}
 

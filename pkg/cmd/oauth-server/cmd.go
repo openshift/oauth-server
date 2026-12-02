@@ -10,17 +10,13 @@ import (
 	"github.com/spf13/cobra"
 
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/serializer"
-	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	serveroptions "k8s.io/apiserver/pkg/server/options"
 	"k8s.io/klog/v2"
 
-	configv1 "github.com/openshift/api/config/v1"
-	osinv1 "github.com/openshift/api/osin/v1"
 	"github.com/openshift/library-go/pkg/serviceability"
 
 	"github.com/openshift/oauth-server/pkg/audit"
+	"github.com/openshift/oauth-server/pkg/oauthserver"
 )
 
 type OsinServerOptions struct {
@@ -91,19 +87,10 @@ func (o *OsinServerOptions) RunOsinServer(ctx context.Context) error {
 		return err
 	}
 
-	// TODO this probably needs to be updated to a container inside openshift/api/osin/v1
-	scheme := runtime.NewScheme()
-	utilruntime.Must(osinv1.Install(scheme))
-	codecs := serializer.NewCodecFactory(scheme)
-	obj, err := runtime.Decode(codecs.UniversalDecoder(osinv1.GroupVersion, configv1.GroupVersion), configContent)
+	config, err := oauthserver.DecodeOsinServerConfig(configContent)
 	if err != nil {
 		return err
 	}
 
-	config, ok := obj.(*osinv1.OsinServerConfig)
-	if !ok {
-		return fmt.Errorf("expected OsinServerConfig, got %T", config)
-	}
-
-	return RunOsinServer(ctx, config, o.Audit)
+	return RunOsinServer(ctx, o.ConfigFile, config, o.Audit)
 }
