@@ -16,13 +16,13 @@ import (
 
 // dynamicCARoundTripper is an http.RoundTripper that rebuilds the underlying
 // http.Transport when the proxy CA rotates. It implements
-// dynamiccertificates.Listener and registers on a shared
-// DynamicFileCAContent provided at construction time. The transport's RootCAs
+// dynamiccertificates.Listener and registers on the dynamicCAContent
+// provided at construction time. The transport's RootCAs
 // combines a static IdP CA (from provider config) with the dynamic proxy CA.
 // Static TLS material (IdP CA certs and client certificate) is loaded once at
 // construction time; only the proxy CA is reloaded dynamically.
 type dynamicCARoundTripper struct {
-	proxyCAContent *dynamiccertificates.DynamicFileCAContent
+	proxyCAContent *dynamicCAContent
 	idpCACerts     []*x509.Certificate
 	clientCert     *tls.Certificate
 	transport      atomic.Pointer[http.Transport]
@@ -31,7 +31,7 @@ type dynamicCARoundTripper struct {
 var _ http.RoundTripper = &dynamicCARoundTripper{}
 var _ dynamiccertificates.Listener = &dynamicCARoundTripper{}
 
-func newDynamicCARoundTripper(proxyCAContent *dynamiccertificates.DynamicFileCAContent, idpCAFile, certFile, keyFile string) (*dynamicCARoundTripper, error) {
+func newDynamicCARoundTripper(proxyCAContent *dynamicCAContent, idpCAFile, certFile, keyFile string) (*dynamicCARoundTripper, error) {
 	if (len(certFile) == 0) != (len(keyFile) == 0) {
 		return nil, errors.New("certFile and keyFile must be specified together")
 	}

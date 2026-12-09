@@ -8,9 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -27,8 +30,6 @@ import (
 	metrics "github.com/openshift/oauth-server/pkg/prometheus"
 	"github.com/openshift/oauth-server/pkg/server/headers"
 )
-
-const proxyCAWatcherHookName = "openshift.io-StartProxyCAWatcher"
 
 // serviceAccountNamespaceFile holds the pod namespace in an in-cluster run.
 // A missing file means events are disabled, a local run has no namespace.
@@ -71,24 +72,50 @@ type configReloader struct {
 	// when oauthConfig stays equal.
 	currentSessionSecrets [][]byte
 
-	// runCtx is the process context received by Run. The reload-scoped
-	// watcher context derives from it, so a server shutdown stops the
-	// serving generation's watcher too.
+	// runCtx is the process context received by Run. The generation-scoped
+	// CA watcher contexts derive from it, so a server shutdown stops the
+	// serving generation's watcher too. It is nil when reload runs outside
+	// Run, in tests: derived contexts fall back to context.Background and
+	// the watcher swap is skipped.
 	runCtx context.Context
+
+	// watchedSecretsPath is the session secrets file the fsnotify watcher
+	// currently watches, the empty string when none. A watch restart
+	// resets it, so a non-empty value is this watcher's registration.
+	// The mutex makes the registration readable from outside the watcher
+	// goroutine, which the tests use to wait before rotating the file.
+	watchedSecretsMu   sync.RWMutex
+	watchedSecretsPath string
+
+	// pendingSecretsPath is the session secrets file of the last rejected
+	// candidate that the serving watch does not already cover, guarded by
+	// watchedSecretsMu. It stays watched while the candidate is pending, so
+	// repairing the file alone re-attempts the candidate without an event
+	// on the config file. The empty string means no candidate is pending.
+	pendingSecretsPath string
+
+	// registeredPendingPath is the pending file the fsnotify watcher
+	// actually registered, guarded by watchedSecretsMu. It differs from
+	// pendingSecretsPath between the record of the candidate and the
+	// registration the watcher performs, the window the registration
+	// recheck covers.
+	registeredPendingPath string
 
 	// eventNamespace is the pod namespace for outcome events. The empty
 	// value disables them, a local run has no service account.
 	eventNamespace string
 
-	// watcherCtx scopes the config-lifetime CA watcher of the serving
-	// generation. It is cancelled when a new generation replaces the watcher.
-	watcherCtx    context.Context
-	watcherCancel context.CancelFunc
-
 	// overlapServedHook fires after the advertised bundle converged on the
 	// old and the new CA set together, right before the publish. Tests pin
 	// the handoff window with it.
 	overlapServedHook func()
+
+	// caWatchers owns the proxy CA watcher lifecycle across generations.
+	caWatchers *proxyCAWatchers
+
+	// initialWatcherHook is the proxy CA watcher of the startup generation;
+	// Run starts it so the watcher has a single owner from the beginning.
+	initialWatcherHook genericapiserver.PostStartHookFunc
 }
 
 // NewConfigReloader builds the reloader for a running server. The initial
@@ -104,6 +131,8 @@ func NewConfigReloader(configPath string, deps *OAuthProcessDependencies, server
 		staticBaseline:        initial.GenericAPIServerConfig,
 		current:               initial.OAuthConfig,
 		currentSessionSecrets: serverConfig.ExtraOAuthConfig.resolvedSessionSecrets,
+		caWatchers:            &proxyCAWatchers{},
+		initialWatcherHook:    serverConfig.ExtraOAuthConfig.proxyCAWatcherHook,
 		eventNamespace:        podNamespaceFromFile(),
 	}
 }
@@ -154,13 +183,72 @@ func (r *configReloader) recordEvent(eventType, reason, message string) {
 	}
 }
 
+// currentWatchedSecretsPath returns the session secrets file this
+// watcher has registered, the empty string when it watches none.
+func (r *configReloader) currentWatchedSecretsPath() string {
+	r.watchedSecretsMu.RLock()
+	defer r.watchedSecretsMu.RUnlock()
+	return r.watchedSecretsPath
+}
+
+func (r *configReloader) setWatchedSecretsPath(path string) {
+	r.watchedSecretsMu.Lock()
+	defer r.watchedSecretsMu.Unlock()
+	r.watchedSecretsPath = path
+}
+
+// currentPendingSecretsPath returns the session secrets file of the
+// pending rejected candidate, the empty string when none is pending.
+func (r *configReloader) currentPendingSecretsPath() string {
+	r.watchedSecretsMu.RLock()
+	defer r.watchedSecretsMu.RUnlock()
+	return r.pendingSecretsPath
+}
+
+func (r *configReloader) setPendingSecretsPath(path string) {
+	r.watchedSecretsMu.Lock()
+	defer r.watchedSecretsMu.Unlock()
+	r.pendingSecretsPath = path
+}
+
+func (r *configReloader) currentRegisteredPendingPath() string {
+	r.watchedSecretsMu.RLock()
+	defer r.watchedSecretsMu.RUnlock()
+	return r.registeredPendingPath
+}
+
+func (r *configReloader) setRegisteredPendingPath(path string) {
+	r.watchedSecretsMu.Lock()
+	defer r.watchedSecretsMu.Unlock()
+	r.registeredPendingPath = path
+}
+
+// setPendingCandidateSecrets records the secrets file a rejected candidate
+// references beyond the serving one, or clears the pending path: a path the
+// serving watch already covers needs no second watch, and a candidate that
+// references none leaves nothing to watch.
+func (r *configReloader) setPendingCandidateSecrets(candidate osinv1.OAuthConfig) {
+	pending := ""
+	if candidate.SessionConfig != nil && len(candidate.SessionConfig.SessionSecretsFile) > 0 {
+		pending = filepath.Clean(candidate.SessionConfig.SessionSecretsFile)
+	}
+	if serving := r.sessionSecretsPath(); serving != "" && pending == filepath.Clean(serving) {
+		pending = ""
+	}
+	r.setPendingSecretsPath(pending)
+}
+
 // Run watches the config file until ctx is done. The watch mirrors the
 // DynamicFileCAContent pattern: watch the file, re-arm on Remove and Rename so
 // the kubelet ConfigMap symlink swap is covered, and retry the whole watch on
 // error.
 func (r *configReloader) Run(ctx context.Context) {
 	r.runCtx = ctx
-	r.watcherCtx, r.watcherCancel = context.WithCancel(ctx)
+	// the startup generation's watcher starts here, with the same owner
+	// that later reloads will swap it through
+	if r.initialWatcherHook != nil {
+		r.caWatchers.swap(r.initialWatcherHook, ctx)
+	}
 	wait.UntilWithContext(ctx, func(ctx context.Context) {
 		if err := r.watchConfigFile(ctx.Done()); err != nil {
 			klog.ErrorS(err, "config file watch failed, will retry", "path", r.configPath)
@@ -181,19 +269,42 @@ func (r *configReloader) watchConfigFile(stopCh <-chan struct{}) error {
 			klog.ErrorS(err, "failed to close the config file watch", "path", r.configPath)
 		}
 	}()
+	// the tracked path describes this watcher: a retry of the Run loop
+	// builds a fresh one, which watches nothing yet
+	r.setWatchedSecretsPath("")
+	r.setRegisteredPendingPath("")
 
 	if err := w.Add(r.configPath); err != nil {
 		return fmt.Errorf("error adding watch for file %s: %w", r.configPath, err)
 	}
-	// check in case the file was updated before the watch started
+	// check in case the file was updated before the watch started: a read
+	// or decode failure must reach the retry loop, or a file that becomes
+	// readable without a new event would leave the old config serving
+	// indefinitely
 	if err := r.reload(); err != nil {
-		klog.ErrorS(err, "config reload failed", "path", r.configPath)
+		return fmt.Errorf("initial config reload failed: %w", err)
+	}
+	if err := r.syncSessionSecretsWatch(w); err != nil {
+		return err
 	}
 
 	for {
 		select {
 		case e := <-w.Events:
-			if err := r.handleWatchEvent(e, w); err != nil {
+			// an event on the secrets file alone carries no configuration
+			// change: the rotation check inside reload decides apply or skip.
+			// fsnotify reports the cleaned name, so the config path compares
+			// cleaned too when the two files are one
+			path := r.configPath
+			if watched := r.currentWatchedSecretsPath(); e.Name == watched && e.Name != filepath.Clean(r.configPath) {
+				path = watched
+			}
+			if err := r.handleWatchEvent(e, w, path); err != nil {
+				return err
+			}
+			// an applied reload may point the serving generation at a
+			// different secrets file
+			if err := r.syncSessionSecretsWatch(w); err != nil {
 				return err
 			}
 		case err := <-w.Errors:
@@ -204,24 +315,151 @@ func (r *configReloader) watchConfigFile(stopCh <-chan struct{}) error {
 	}
 }
 
-// handleWatchEvent reloads the configuration and restarts the watch on a
-// Remove or Rename event, which is how the kubelet symlink swap presents.
-func (r *configReloader) handleWatchEvent(e fsnotify.Event, w *fsnotify.Watcher) error {
-	defer func() {
-		if err := r.reload(); err != nil {
-			klog.ErrorS(err, "config reload failed", "path", r.configPath)
+// sessionSecretsPath returns the session secrets file of the serving
+// generation, or the empty string when sessions carry no file.
+func (r *configReloader) sessionSecretsPath() string {
+	if r.current.SessionConfig == nil {
+		return ""
+	}
+	return r.current.SessionConfig.SessionSecretsFile
+}
+
+// syncSessionSecretsWatch points the watcher at the serving generation's
+// session secrets file and keeps the pending candidate's file watched. A
+// failure to add a path reaches the retry loop: the file may not exist
+// yet.
+func (r *configReloader) syncSessionSecretsWatch(w *fsnotify.Watcher) error {
+	if err := r.syncServingSecretsWatch(w); err != nil {
+		return err
+	}
+	return r.syncPendingSecretsWatch(w)
+}
+
+// syncServingSecretsWatch points the watcher at the serving generation's
+// session secrets file, so a rotation of that file alone reaches reload
+// without an event on the config file. A failure to add the new path
+// reaches the retry loop: the file may not exist yet.
+func (r *configReloader) syncServingSecretsWatch(w *fsnotify.Watcher) error {
+	desired := r.sessionSecretsPath()
+	// fsnotify registers and reports the cleaned path: the tracked name
+	// must be that one, or an event for a configured path with redundant
+	// segments matches nothing and the re-arm never happens. Reads keep
+	// the configured path.
+	normalized := ""
+	if desired != "" {
+		normalized = filepath.Clean(desired)
+	}
+	if normalized != r.currentWatchedSecretsPath() {
+		if previous := r.currentWatchedSecretsPath(); previous != "" {
+			if err := w.Remove(previous); err != nil && !errors.Is(err, fsnotify.ErrNonExistentWatch) {
+				klog.InfoS("Failed to remove session secrets file watch, it may have been deleted", "file", previous, "err", err)
+			}
 		}
-	}()
-	if !e.Has(fsnotify.Remove) && !e.Has(fsnotify.Rename) {
-		return nil
-	}
-	if err := w.Remove(r.configPath); err != nil && !errors.Is(err, fsnotify.ErrNonExistentWatch) {
-		klog.InfoS("Failed to remove file watch, it may have been deleted", "file", r.configPath, "err", err)
-	}
-	if err := w.Add(r.configPath); err != nil {
-		return fmt.Errorf("error adding watch for file %s: %w", r.configPath, err)
+		if normalized != "" {
+			if err := w.Add(normalized); err != nil {
+				return fmt.Errorf("error adding watch for session secrets file %s: %w", desired, err)
+			}
+		}
+		r.setWatchedSecretsPath(normalized)
+		if normalized != "" {
+			// a rotation between the read inside reload and the watch
+			// registration produced no event: re-check the material the serving
+			// store was built from, so the change reaches the reload path anyway
+			if r.sessionSecretsRotated(r.current) {
+				if err := r.reload(); err != nil {
+					return fmt.Errorf("session secrets rotation after watch registration: %w", err)
+				}
+			}
+		}
 	}
 	return nil
+}
+
+// syncPendingSecretsWatch owns the watch of the pending candidate's
+// session secrets file. A registration the owner cannot perform reaches
+// the retry loop, and a registration that succeeds re-checks the
+// candidate: its file can have been repaired in the window between the
+// rejection and the registration, and no event covers that window.
+func (r *configReloader) syncPendingSecretsWatch(w *fsnotify.Watcher) error {
+	watchedServing := r.currentWatchedSecretsPath()
+	switch pending := r.currentPendingSecretsPath(); {
+	case pending == "":
+		// no candidate is pending: its registration must go too, unless the
+		// serving watch took the path over
+		switch registered := r.currentRegisteredPendingPath(); {
+		case registered == "", registered == watchedServing:
+			r.setRegisteredPendingPath("")
+		default:
+			if err := w.Remove(registered); err != nil && !errors.Is(err, fsnotify.ErrNonExistentWatch) {
+				klog.InfoS("Failed to remove the dropped pending watch, it may have been deleted", "file", registered, "err", err)
+			}
+			r.setRegisteredPendingPath("")
+		}
+	case pending == watchedServing:
+		// the pending file became the serving one: its registration belongs
+		// to the serving watch now
+		r.setRegisteredPendingPath("")
+	default:
+		// ownership first: a registered path the serving watch took over is
+		// no longer ours to remove, a superseded one stops being watched
+		if registered := r.currentRegisteredPendingPath(); registered == watchedServing {
+			r.setRegisteredPendingPath("")
+		} else if registered != "" && registered != pending {
+			if err := w.Remove(registered); err != nil && !errors.Is(err, fsnotify.ErrNonExistentWatch) {
+				klog.InfoS("Failed to remove the superseded pending watch, it may have been deleted", "file", registered, "err", err)
+			}
+			r.setRegisteredPendingPath("")
+		}
+		if r.currentRegisteredPendingPath() == pending {
+			return nil
+		}
+		if err := w.Add(pending); err != nil {
+			// a pending file the watcher cannot register now must not become
+			// invisible to recovery: the error reaches the retry loop, which
+			// rebuilds the watch and re-attempts the registration and the
+			// candidate together
+			return fmt.Errorf("error adding watch for pending session secrets file %s: %w", pending, err)
+		}
+		r.setRegisteredPendingPath(pending)
+		// the repair can land between the rejection that recorded the
+		// pending file and this registration, and no event covers the
+		// window: re-check the candidate now that its file is observable
+		if err := r.reload(); err != nil {
+			return fmt.Errorf("pending candidate recheck after watch registration: %w", err)
+		}
+		// an applied candidate moves the serving watch too; sync it before
+		// returning, so no rotation window stays open
+		if err := r.syncServingSecretsWatch(w); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// transientCandidateError reports whether a candidate rejection may
+// resolve without a new event on the config file: a referenced file that
+// does not exist yet may appear, and a timed-out bootstrap check may
+// succeed once the Kubernetes API answers again. Only a rejection no
+// retry can fix is final.
+func transientCandidateError(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, errBootstrapCheckTimedOut) || errors.Is(err, errBootstrapCheckFailed)
+}
+
+// handleWatchEvent reloads the configuration and restarts the watch on a
+// Remove or Rename event, which is how the kubelet symlink swap presents.
+// The watch is re-armed before reloading so events during the reload are
+// not lost, and a reload failure is returned: the retry loop must re-read
+// a file that may become readable without a new event.
+func (r *configReloader) handleWatchEvent(e fsnotify.Event, w *fsnotify.Watcher, path string) error {
+	if e.Has(fsnotify.Remove) || e.Has(fsnotify.Rename) {
+		if err := w.Remove(path); err != nil && !errors.Is(err, fsnotify.ErrNonExistentWatch) {
+			klog.InfoS("Failed to remove file watch, it may have been deleted", "file", path, "err", err)
+		}
+		if err := w.Add(path); err != nil {
+			return fmt.Errorf("error adding watch for file %s: %w", path, err)
+		}
+	}
+	return r.reload()
 }
 
 // sessionSecretsRotated reports whether the key material behind the
@@ -261,21 +499,34 @@ func (r *configReloader) reload() error {
 		klog.Warningf("ignoring configuration change outside oauthConfig in %s, it requires a Deployment rollout", r.configPath)
 		r.recordEvent(corev1.EventTypeWarning, "OAuthConfigStaticChangeRefused",
 			fmt.Sprintf("configuration change outside oauthConfig ignored, it requires a Deployment rollout; serving oauthConfig digest %s", servingDigest))
+		// the refused candidate stays pending: its oauthConfig section may
+		// become applicable once the static section rolls back
+		r.setPendingCandidateSecrets(newConfig.OAuthConfig)
 		return nil
 	}
 
 	if reflect.DeepEqual(newConfig.OAuthConfig, r.current) && !r.sessionSecretsRotated(newConfig.OAuthConfig) {
 		metrics.RecordConfigReload(metrics.ConfigReloadSkipped)
 		klog.V(4).InfoS("configuration unchanged, skipping reload", "path", r.configPath)
+		// the file matches the serving generation: no candidate is pending
+		r.setPendingSecretsPath("")
 		return nil
 	}
 
 	newDigest := oauthConfigDigest(newConfig.OAuthConfig)
 	extra, err := newExtraOAuthConfig(r.deps, newConfig.OAuthConfig)
 	if err != nil {
+		r.setPendingCandidateSecrets(newConfig.OAuthConfig)
+		if transientCandidateError(err) {
+			// a rejection whose cause may resolve without a new event on the
+			// config file reaches the retry loop, or the old configuration
+			// serves indefinitely. No event: the retry outcome reports itself.
+			metrics.RecordConfigReload(metrics.ConfigReloadReadErr)
+			return fmt.Errorf("transient candidate construction failure, will retry: %w", err)
+		}
 		metrics.RecordConfigReload(metrics.ConfigReloadRejected)
-		servingDigest := oauthConfigDigest(r.current)
 		klog.Warningf("rejecting invalid oauthConfig in %s, keeping the last valid configuration: %v", r.configPath, err)
+		servingDigest := oauthConfigDigest(r.current)
 		r.recordEvent(corev1.EventTypeWarning, "OAuthConfigRejected",
 			fmt.Sprintf("invalid oauthConfig rejected, keeping the last valid configuration: %v; serving oauthConfig digest %s", err, servingDigest))
 		return nil
@@ -287,36 +538,43 @@ func (r *configReloader) reload() error {
 	}
 	mux, err := newServerConfig.WithOAuth(r.serverConfig.startingHandler)
 	if err != nil {
+		// the candidate's CA watcher was constructed and must not outlive
+		// the rejection: run its hook against a cancelled context so the
+		// vendor controller shuts its queue down
+		if extra.proxyCAWatcherHook != nil {
+			r.caWatchers.discard(extra.proxyCAWatcherHook)
+		}
+		r.setPendingCandidateSecrets(newConfig.OAuthConfig)
+		if transientCandidateError(err) {
+			// same transient class as construction: return the error so the
+			// watcher retry loop re-attempts
+			metrics.RecordConfigReload(metrics.ConfigReloadReadErr)
+			return fmt.Errorf("transient candidate construction failure, will retry: %w", err)
+		}
 		metrics.RecordConfigReload(metrics.ConfigReloadRejected)
-		servingDigest := oauthConfigDigest(r.current)
 		klog.Warningf("rejecting oauthConfig in %s that fails handler construction, keeping the last valid configuration: %v", r.configPath, err)
+		servingDigest := oauthConfigDigest(r.current)
 		r.recordEvent(corev1.EventTypeWarning, "OAuthConfigRejected",
 			fmt.Sprintf("oauthConfig that fails handler construction rejected, keeping the last valid configuration: %v; serving oauthConfig digest %s", err, servingDigest))
 		return nil
 	}
 
-	// the swap point: past here the new generation is accepted. The old CA
-	// watcher stops, the new one starts scoped to this generation, and the
-	// handler publishes last so a watcher failure cannot desynchronize them.
-	// runCtx is nil only when reload runs outside Run, in tests: the watcher
-	// lifecycle then has no process context to derive from.
+	// the swap point: past here the new generation is accepted. The CA
+	// watcher swaps with it: the previous one stops and a generation with
+	// no proxy CA leaves none running.
 	if r.runCtx != nil {
-		if r.watcherCancel != nil {
-			r.watcherCancel()
-		}
-		r.watcherCtx, r.watcherCancel = context.WithCancel(r.runCtx)
-		if hook, ok := extra.postStartHooks[proxyCAWatcherHookName]; ok {
-			go func() {
-				if err := hook(genericapiserver.PostStartHookContext{Context: r.watcherCtx}); err != nil {
-					klog.ErrorS(err, "proxy CA watcher failed to start")
-				}
-			}()
+		if extra.proxyCAWatcherHook != nil {
+			r.caWatchers.swap(extra.proxyCAWatcherHook, r.runCtx)
+		} else {
+			r.caWatchers.stop()
 		}
 	}
 	r.current = newConfig.OAuthConfig
 	// the comparison basis of the next reload is the key material this
 	// generation's store was built from, captured with the construction
 	r.currentSessionSecrets = extra.resolvedSessionSecrets
+	// the candidate is serving: nothing is pending anymore
+	r.setPendingSecretsPath("")
 	// the advertised IdP client CA bundle swaps with the generation: a
 	// rejected candidate must leave the advertised CAs untouched. The mux
 	// waits for the handshake to serve the new bundle, so a client

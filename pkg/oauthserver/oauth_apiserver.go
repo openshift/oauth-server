@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -15,12 +16,12 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	genericapiserver "k8s.io/apiserver/pkg/server"
-	"k8s.io/apiserver/pkg/server/dynamiccertificates"
 	kclientset "k8s.io/client-go/kubernetes"
 	authenticationv1client "k8s.io/client-go/kubernetes/typed/authentication/v1"
 	corev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/cert"
 	"k8s.io/klog/v2"
 
 	osinv1 "github.com/openshift/api/osin/v1"
@@ -105,7 +106,17 @@ func NewOAuthProcessDependencies(userClientConfig *rest.Config) (*OAuthProcessDe
 		return nil, err
 	}
 
-	bootstrapUserDataGetter := bootstrap.NewBootstrapUserDataGetter(kubeClient.CoreV1(), kubeClient.CoreV1())
+	// the vendored getter issues its Kubernetes request on context.TODO, so
+	// the request itself carries no deadline: the wait bound alone leaves
+	// one goroutine and one request behind every hung API. A dedicated
+	// client with an enforced timeout bounds the request itself.
+	bootstrapClientConfig := *userClientConfig
+	bootstrapClientConfig.Timeout = bootstrapRequestTimeout
+	bootstrapKubeClient, err := kclientset.NewForConfig(&bootstrapClientConfig)
+	if err != nil {
+		return nil, err
+	}
+	bootstrapUserDataGetter := bootstrap.NewBootstrapUserDataGetter(bootstrapKubeClient.CoreV1(), bootstrapKubeClient.CoreV1())
 
 	userInformer := userinformer.NewSharedInformerFactory(userClient, time.Second*30)
 	if err := userInformer.User().V1().Groups().Informer().AddIndexers(cache.Indexers{
@@ -228,11 +239,8 @@ func newExtraOAuthConfig(deps *OAuthProcessDependencies, oauthConfig osinv1.OAut
 
 		resolvedSessionSecrets: resolvedSessionSecrets,
 
-		postStartHooks:       map[string]genericapiserver.PostStartHookFunc{},
+		proxyCAWatcherHook:   transport.watcherHook,
 		transportBuilderFunc: transport.builderFunc,
-	}
-	if transport.watcherHook != nil {
-		extra.postStartHooks[proxyCAWatcherHookName] = transport.watcherHook
 	}
 
 	return extra, nil
@@ -268,6 +276,13 @@ func newSessionSecrets() [][]byte {
 	return [][]byte{crypto.RandomBits(sha256KeyLenBits), crypto.RandomBits(aes256KeyLenBits)}
 }
 
+// bootstrapRequestTimeout bounds one bootstrap lookup request at the
+// client level, so a request the API never answers still ends. It matches
+// the wait bound of the check: a request that outlives it surfaces as a
+// failed lookup, which the retry classification already treats as
+// transient.
+const bootstrapRequestTimeout = 10 * time.Second
+
 // bootstrapCheckTimeout bounds the bootstrap user check of a candidate.
 // The vendored getter issues its Kubernetes request on context.TODO, so
 // this wrapper is the only deadline the call has: without it one blocked
@@ -275,6 +290,18 @@ func newSessionSecrets() [][]byte {
 // timeout rejects the candidate, so the serving generation keeps deciding.
 // A var so tests can shorten it.
 var bootstrapCheckTimeout = 10 * time.Second
+
+// errBootstrapCheckTimedOut marks a rejection whose cause may resolve
+// without a new filesystem event: the Kubernetes API the check consults
+// may come back, so the watcher retry loop must re-attempt the candidate.
+var errBootstrapCheckTimedOut = errors.New("bootstrap user check timed out")
+
+// errBootstrapCheckFailed marks a rejection whose cause is the bootstrap
+// lookup itself rather than the configuration: a failed or slow Kubernetes
+// API may recover without a new event on the config file, so the retry
+// loop must re-attempt the candidate. Configuration errors detected
+// elsewhere stay on the rejection path.
+var errBootstrapCheckFailed = errors.New("bootstrap user check failed")
 
 // bootstrapUserEnabled reports whether the bootstrap user is enabled,
 // bounded by bootstrapCheckTimeout.
@@ -290,9 +317,14 @@ func bootstrapUserEnabled(getter bootstrap.BootstrapUserDataGetter) (bool, error
 	}()
 	select {
 	case r := <-results:
-		return r.enabled, r.err
+		if r.err != nil {
+			// preserve the source error beside the sentinel, so both the
+			// retry classification and the caller's diagnostics see it
+			return false, fmt.Errorf("%w: %w", errBootstrapCheckFailed, r.err)
+		}
+		return r.enabled, nil
 	case <-time.After(bootstrapCheckTimeout):
-		return false, fmt.Errorf("bootstrap user check timed out after %s", bootstrapCheckTimeout)
+		return false, fmt.Errorf("%w after %s", errBootstrapCheckTimedOut, bootstrapCheckTimeout)
 	}
 }
 
@@ -398,6 +430,8 @@ type OAuthProcessDependencies struct {
 	// rotates it by accident.
 	SessionSecrets [][]byte
 
+	// postStartHooks holds the hooks run when the server starts. The user
+	// informer is one.
 	postStartHooks map[string]genericapiserver.PostStartHookFunc
 }
 
@@ -413,10 +447,10 @@ type ExtraOAuthConfig struct {
 
 	SessionAuth session.SessionAuthenticator
 
-	// postStartHooks holds the hooks owned by the current configuration
-	// generation. The proxy CA watcher is one: it is rebuilt when
-	// proxyTrustedCA changes.
-	postStartHooks map[string]genericapiserver.PostStartHookFunc
+	// proxyCAWatcherHook runs the proxy CA file watcher of this generation,
+	// nil when no proxy CA is configured. The reloader owns its lifecycle:
+	// it starts the initial one in Run and swaps it at each reload.
+	proxyCAWatcherHook genericapiserver.PostStartHookFunc
 
 	// transportBuilderFunc creates an http.RoundTripper for outbound IdP requests.
 	// When a proxy CA is configured, it produces dynamicCARoundTrippers that share
@@ -445,17 +479,31 @@ func configureTransport(proxyCAFile string) (transportSetup, error) {
 		return transportSetup{builderFunc: newStaticRoundTripper}, nil
 	}
 
-	proxyCAContent, err := dynamiccertificates.NewDynamicCAContentFromFile("proxy-ca", proxyCAFile)
+	// validate before constructing: the vendor constructor starts its
+	// workqueue goroutine before reading the file, and an error after that
+	// loses the only reference to the queue, leaking the goroutine on
+	// every retry of a missing or invalid file
+	pem, err := os.ReadFile(proxyCAFile)
 	if err != nil {
-		return transportSetup{}, fmt.Errorf("error loading proxy CA from %q: %w", proxyCAFile, err)
+		return transportSetup{}, fmt.Errorf("error reading proxy CA from %q: %w", proxyCAFile, err)
 	}
+	// the same parser the vendor loader applies, so a bundle accepted here
+	// also passes the verification that follows
+	if _, err := cert.NewPoolFromBytes(pem); err != nil {
+		return transportSetup{}, fmt.Errorf("error parsing proxy CA from %q: %w", proxyCAFile, err)
+	}
+
+	// built from the validated content, not re-read from the file: the
+	// vendor file constructor starts its workqueue before reading, and a
+	// failure after that loses the only reference to the queue
+	proxyCAContent := newDynamicCAContent("proxy-ca", proxyCAFile, pem)
 
 	return transportSetup{
 		builderFunc: func(ca, certFile, keyFile string) (http.RoundTripper, error) {
 			return newDynamicCARoundTripper(proxyCAContent, ca, certFile, keyFile)
 		},
 		watcherHook: func(ctx genericapiserver.PostStartHookContext) error {
-			go proxyCAContent.Run(ctx, 1)
+			go proxyCAContent.Run(ctx)
 			return nil
 		},
 	}, nil
@@ -524,12 +572,6 @@ func (c completedOAuthConfig) New(delegationTarget genericapiserver.DelegationTa
 
 	s := &OAuthServer{
 		GenericAPIServer: genericServer,
-	}
-
-	for hookname, hook := range c.ExtraOAuthConfig.postStartHooks {
-		if err := s.GenericAPIServer.AddPostStartHook(hookname, hook); err != nil {
-			return nil, err
-		}
 	}
 
 	for hookname, hook := range c.ExtraOAuthConfig.Process.postStartHooks {

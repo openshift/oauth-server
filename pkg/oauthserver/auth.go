@@ -591,7 +591,7 @@ func (c *OAuthServerConfig) getPasswordAuthenticator(identityProvider osinv1.Ide
 			return nil, fmt.Errorf("HTPasswdFile is required to support htpasswd auth")
 		}
 		if htpasswordAuth, err := htpasswd.New(identityProvider.Name, htpasswdFile, identityMapper); err != nil {
-			return nil, fmt.Errorf("Error loading htpasswd file %s: %v", htpasswdFile, err)
+			return nil, fmt.Errorf("Error loading htpasswd file %s: %w", htpasswdFile, err)
 		} else {
 			return htpasswordAuth, nil
 		}
@@ -603,7 +603,7 @@ func (c *OAuthServerConfig) getPasswordAuthenticator(identityProvider osinv1.Ide
 		}
 		transport, err := c.transportFor(connectionInfo.CA, connectionInfo.CertInfo.CertFile, connectionInfo.CertInfo.KeyFile)
 		if err != nil {
-			return nil, fmt.Errorf("Error building BasicAuthPasswordIdentityProvider client: %v", err)
+			return nil, fmt.Errorf("Error building BasicAuthPasswordIdentityProvider client: %w", err)
 		}
 		return basicauthpassword.New(identityProvider.Name, connectionInfo.URL, transport, identityMapper), nil
 
@@ -614,7 +614,7 @@ func (c *OAuthServerConfig) getPasswordAuthenticator(identityProvider osinv1.Ide
 		}
 		transport, err := c.transportFor(connectionInfo.CA, connectionInfo.CertInfo.CertFile, connectionInfo.CertInfo.KeyFile)
 		if err != nil {
-			return nil, fmt.Errorf("Error building KeystonePasswordIdentityProvider client: %v", err)
+			return nil, fmt.Errorf("Error building KeystonePasswordIdentityProvider client: %w", err)
 		}
 
 		return keystonepassword.New(identityProvider.Name, connectionInfo.URL, transport, provider.DomainName, identityMapper, provider.UseKeystoneIdentity), nil

@@ -148,6 +148,21 @@ func writeFile(t *testing.T, path string, data []byte) {
 	}
 }
 
+// writeFileAtomically replaces the file content with one rename, so a
+// racing reader never observes the placeholder window of a direct create:
+// a read of the empty file reads as a parse failure with no revision
+// behind it.
+func writeFileAtomically(t *testing.T, path string, data []byte) {
+	t.Helper()
+	tmp := filepath.Join(filepath.Dir(path), ".tmp-"+filepath.Base(path))
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func doRequest(t *testing.T, rt http.RoundTripper, url string) (*http.Response, error) {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), "GET", url, nil)

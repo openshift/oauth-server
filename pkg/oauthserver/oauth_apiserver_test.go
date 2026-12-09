@@ -120,7 +120,7 @@ func TestProxyCAIntegration(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	hook := c.ExtraOAuthConfig.postStartHooks[proxyCAWatcherHookName]
+	hook := c.ExtraOAuthConfig.proxyCAWatcherHook
 	if hook == nil {
 		t.Fatal("expected the config constructor to register the proxy CA watcher hook")
 	}
