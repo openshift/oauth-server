@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"strings"
 
 	"github.com/openshift/osin"
 	"github.com/openshift/osincli"
@@ -297,6 +296,8 @@ func (c *OAuthServerConfig) getAuthenticationHandler(mux oauthserver.Mux, errorH
 	// TODO: make this ordered once we can have more than one
 	challengers := map[string]handlers.AuthenticationChallenger{}
 
+	derivedRoutes := newDerivedRoutes()
+
 	redirectors := new(handlers.AuthenticationRedirectors)
 
 	// Determine if we have more than one password-based Identity Provider
@@ -353,9 +354,14 @@ func (c *OAuthServerConfig) getAuthenticationHandler(mux oauthserver.Mux, errorH
 					// If there is more than one Identity Provider acting as a login
 					// provider, we need to give each of them their own login path,
 					// to avoid ambiguity.
-					loginPath = path.Join(openShiftLoginPrefix, strings.ReplaceAll(identityProvider.Name, " ", "%20"))
-					// url-encode the provider name for redirecting
-					redirectLoginPath = path.Join(openShiftLoginPrefix, (&url.URL{Path: identityProvider.Name}).String())
+					claimed, err := derivedRoutes.claim(openShiftLoginPrefix, identityProvider.Name)
+					if err != nil {
+						return nil, err
+					}
+					// claim encodes the name the same way a Location redirect
+					// does, so the pattern and the redirect address are one string
+					loginPath = claimed
+					redirectLoginPath = claimed
 				}
 
 				// Since we're redirecting to a local login page, we don't need to force absolute URL resolution
@@ -397,7 +403,11 @@ func (c *OAuthServerConfig) getAuthenticationHandler(mux oauthserver.Mux, errorH
 			// If the specified errorHandler doesn't handle the login error, let the state error handler attempt to propagate specific errors back to the token requester
 			oauthErrorHandler := handlers.AuthenticationErrorHandlers{errorHandler, state}
 
-			callbackPath := path.Join(openShiftOAuthCallbackPrefix, strings.ReplaceAll(identityProvider.Name, " ", "%20"))
+			claimed, err := derivedRoutes.claim(openShiftOAuthCallbackPrefix, identityProvider.Name)
+			if err != nil {
+				return nil, err
+			}
+			callbackPath := claimed
 			oauthRedirector, oauthHandler, err := external.NewExternalOAuthRedirector(oauthProvider, state, c.ExtraOAuthConfig.Options.MasterPublicURL+callbackPath, oauthSuccessHandler, oauthErrorHandler, identityMapper)
 			if err != nil {
 				return nil, fmt.Errorf("unexpected error: %v", err)

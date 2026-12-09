@@ -21,6 +21,7 @@ import (
 	corev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/klog/v2"
 
 	osinv1 "github.com/openshift/api/osin/v1"
 	oauthclient "github.com/openshift/client-go/oauth/clientset/versioned/typed/oauth/v1"
@@ -129,6 +130,7 @@ func NewOAuthProcessDependencies(userClientConfig *rest.Config) (*OAuthProcessDe
 		OAuthClientAuthorizationClient: oauthClient.OAuthClientAuthorizations(),
 		BootstrapUserDataGetter:        bootstrapUserDataGetter,
 		TokenReviewClient:              kubeClient.AuthenticationV1().TokenReviews(),
+		SessionSecrets:                 newSessionSecrets(),
 
 		postStartHooks: map[string]genericapiserver.PostStartHookFunc{
 			"openshift.io-StartUserInformer": func(ctx genericapiserver.PostStartHookContext) error {
@@ -159,10 +161,16 @@ func newExtraOAuthConfig(deps *OAuthProcessDependencies, oauthConfig osinv1.OAut
 	}
 
 	var sessionAuth session.SessionAuthenticator
+	var resolvedSessionSecrets [][]byte
 	if oauthConfig.SessionConfig != nil {
 		// TODO we really need to enforce HTTPS always
 		secure := isHTTPS(oauthConfig.MasterPublicURL)
-		auth, err := buildSessionAuth(secure, oauthConfig.SessionConfig, deps.BootstrapUserDataGetter)
+		secrets, err := sessionSecretsFor(deps, oauthConfig.SessionConfig)
+		if err != nil {
+			return nil, err
+		}
+		resolvedSessionSecrets = secrets
+		auth, err := buildSessionAuth(secure, oauthConfig.SessionConfig, secrets, deps.BootstrapUserDataGetter)
 		if err != nil {
 			return nil, err
 		}
@@ -218,6 +226,8 @@ func newExtraOAuthConfig(deps *OAuthProcessDependencies, oauthConfig osinv1.OAut
 		Options:     oauthConfig,
 		SessionAuth: sessionAuth,
 
+		resolvedSessionSecrets: resolvedSessionSecrets,
+
 		postStartHooks:       map[string]genericapiserver.PostStartHookFunc{},
 		transportBuilderFunc: transport.builderFunc,
 	}
@@ -228,14 +238,34 @@ func newExtraOAuthConfig(deps *OAuthProcessDependencies, oauthConfig osinv1.OAut
 	return extra, nil
 }
 
-func buildSessionAuth(secure bool, config *osinv1.SessionConfig, getter bootstrap.BootstrapUserDataGetter) (session.SessionAuthenticator, error) {
-	secrets, err := getSessionSecrets(config.SessionSecretsFile)
-	if err != nil {
-		return nil, err
-	}
+func buildSessionAuth(secure bool, config *osinv1.SessionConfig, secrets [][]byte, getter bootstrap.BootstrapUserDataGetter) (session.SessionAuthenticator, error) {
 	sessionStore := session.NewStore(config.SessionName, secure, secrets...)
 	sessionAuthenticator := session.NewAuthenticator(sessionStore, time.Duration(config.SessionMaxAgeSeconds)*time.Second)
 	return session.NewBootstrapAuthenticator(sessionAuthenticator, getter, sessionStore), nil
+}
+
+// sessionSecretsFor resolves the session key material for a candidate:
+// the content of the configured file, or the process-lifetime random
+// secrets when no file is set. The store is stateless beyond keys and
+// options, so sessions survive a reload exactly when this returns the same
+// material: a rotated file applies immediately and an unrelated change
+// never rotates generated keys.
+func sessionSecretsFor(deps *OAuthProcessDependencies, config *osinv1.SessionConfig) ([][]byte, error) {
+	if config == nil || len(config.SessionSecretsFile) == 0 {
+		return deps.SessionSecrets, nil
+	}
+	return getSessionSecrets(config.SessionSecretsFile)
+}
+
+// newSessionSecrets generates the random signing and encryption secrets
+// used when no session secrets file is configured. They are generated once
+// per process so a configuration change never rotates them by accident.
+func newSessionSecrets() [][]byte {
+	const (
+		sha256KeyLenBits = sha256.BlockSize * 8 // max key size with HMAC SHA256
+		aes256KeyLenBits = 256                  // max key size with AES (AES-256)
+	)
+	return [][]byte{crypto.RandomBits(sha256KeyLenBits), crypto.RandomBits(aes256KeyLenBits)}
 }
 
 // bootstrapCheckTimeout bounds the bootstrap user check of a candidate.
@@ -267,41 +297,52 @@ func bootstrapUserEnabled(getter bootstrap.BootstrapUserDataGetter) (bool, error
 }
 
 func getSessionSecrets(filename string) ([][]byte, error) {
+	if len(filename) == 0 {
+		return nil, fmt.Errorf("no sessionSecretsFile configured")
+	}
 	// Build secrets list
 	var secrets [][]byte
 
-	if len(filename) != 0 {
-		data, err := os.ReadFile(filename)
-		if err != nil {
-			return nil, err
-		}
-		jsonData, err := yaml.ToJSON(data)
-		if err != nil {
-			// probably just json already
-			jsonData = data
-		}
-		sessionSecrets := &osinv1.SessionSecrets{}
-		if err := json.NewDecoder(bytes.NewBuffer(jsonData)).Decode(sessionSecrets); err != nil {
-			return nil, fmt.Errorf("error reading sessionSecretsFile %s: %v", filename, err)
-		}
+	data, err := os.ReadFile(filename)
+	if err != nil {
+		return nil, err
+	}
+	jsonData, err := yaml.ToJSON(data)
+	if err != nil {
+		// probably just json already
+		jsonData = data
+	}
+	sessionSecrets := &osinv1.SessionSecrets{}
+	if err := json.NewDecoder(bytes.NewBuffer(jsonData)).Decode(sessionSecrets); err != nil {
+		return nil, fmt.Errorf("error reading sessionSecretsFile %s: %v", filename, err)
+	}
 
-		if len(sessionSecrets.Secrets) == 0 {
-			return nil, fmt.Errorf("sessionSecretsFile %s contained no secrets", filename)
-		}
+	if len(sessionSecrets.Secrets) == 0 {
+		return nil, fmt.Errorf("sessionSecretsFile %s contained no secrets", filename)
+	}
 
-		for _, s := range sessionSecrets.Secrets {
-			// TODO make these length independent
+	for i, s := range sessionSecrets.Secrets {
+		unusable := ""
+		if len(s.Authentication) == 0 {
+			unusable = "an empty authentication key"
+		} else if l := len(s.Encryption); l != 16 && l != 24 && l != 32 {
+			unusable = fmt.Sprintf("an encryption key of %d bytes, must be 16, 24, or 32", l)
+		}
+		if unusable == "" {
 			secrets = append(secrets, []byte(s.Authentication))
 			secrets = append(secrets, []byte(s.Encryption))
+			continue
 		}
-	} else {
-		// Generate random signing and encryption secrets if none are specified in config
-		const (
-			sha256KeyLenBits = sha256.BlockSize * 8 // max key size with HMAC SHA256
-			aes256KeyLenBits = 256                  // max key size with AES (AES-256)
-		)
-		secrets = append(secrets, crypto.RandomBits(sha256KeyLenBits))
-		secrets = append(secrets, crypto.RandomBits(aes256KeyLenBits))
+		// the primary pair signs every new cookie, so an unusable one breaks
+		// every login while the candidate is already serving. A fallback
+		// pair only decodes the cookies it signed, and the store treats a
+		// decoding failure as a reauthentication, so the server served such
+		// files before the reload path: warn and skip, stay strict on the
+		// primary.
+		if i == 0 {
+			return nil, fmt.Errorf("sessionSecretsFile %s secret %d has %s", filename, i, unusable)
+		}
+		klog.Warningf("ignoring unusable session secret %d in sessionSecretsFile %s: %s", i, filename, unusable)
 	}
 
 	return secrets, nil
@@ -352,6 +393,11 @@ type OAuthProcessDependencies struct {
 	BootstrapUserDataGetter bootstrap.BootstrapUserDataGetter
 	TokenReviewClient       authenticationv1client.TokenReviewInterface
 
+	// SessionSecrets holds the random session key material for the no-file
+	// case, generated once per process so a configuration change never
+	// rotates it by accident.
+	SessionSecrets [][]byte
+
 	postStartHooks map[string]genericapiserver.PostStartHookFunc
 }
 
@@ -376,6 +422,13 @@ type ExtraOAuthConfig struct {
 	// When a proxy CA is configured, it produces dynamicCARoundTrippers that share
 	// a single file watcher; otherwise it produces static transports.
 	transportBuilderFunc func(ca, certFile, keyFile string) (http.RoundTripper, error)
+
+	// resolvedSessionSecrets is the key material this candidate's session
+	// store was built from, the same read that built the store. The
+	// reloader compares it, so the comparison basis is always the keys the
+	// serving generation consumes, never a later re-read that can diverge.
+	// It is nil when the candidate carries no session config.
+	resolvedSessionSecrets [][]byte
 }
 
 // transportSetup is the output of configureTransport: the transport builder

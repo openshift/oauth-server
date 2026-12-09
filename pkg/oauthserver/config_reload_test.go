@@ -6,12 +6,20 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	userapi "github.com/openshift/api/user/v1"
+	usercache "github.com/openshift/library-go/pkg/oauth/usercache"
 	"io"
+	"k8s.io/apimachinery/pkg/types"
+	clienttesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +32,7 @@ import (
 	fakekube "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/component-base/metrics/legacyregistry"
 
+	configv1 "github.com/openshift/api/config/v1"
 	oauthv1 "github.com/openshift/api/oauth/v1"
 	osinv1 "github.com/openshift/api/osin/v1"
 	fakeoauthclient "github.com/openshift/client-go/oauth/clientset/versioned/fake"
@@ -103,15 +112,15 @@ func writeReloadTestConfig(t *testing.T, path string, config *osinv1.OsinServerC
 }
 
 func newTestSessionAuth() session.SessionAuthenticator {
-	store := session.NewStore("ssn", false, []byte("test-auth-secret"), []byte("test-enc-secret"))
+	// the encryption key must be 16, 24, or 32 bytes, the length the
+	// gorilla codec accepts, so the login flow can actually issue a cookie
+	store := session.NewStore("ssn", false, []byte("test-auth-secret"), []byte("0123456789abcdef0123456789abcdef"))
 	return session.NewAuthenticator(store, 10*time.Minute)
 }
 
-// newReloadTestServer builds a server config whose mux serves the initial
-// generation through the swappable handler, the same wiring
-// buildHandlerChainForOAuth performs.
-func newReloadTestServer(t *testing.T, initial *osinv1.OsinServerConfig) *OAuthServerConfig {
-	t.Helper()
+// newReloadTestServerConfig builds the server config without constructing
+// the OAuth mux, for tests that exercise WithOAuth construction itself.
+func newReloadTestServerConfig(t *testing.T, initial *osinv1.OsinServerConfig) *OAuthServerConfig {
 	client := &oauthv1.OAuthClient{
 		ObjectMeta: metav1.ObjectMeta{Name: reloadTestClientName},
 		Secret:     "mysecret",
@@ -119,19 +128,76 @@ func newReloadTestServer(t *testing.T, initial *osinv1.OsinServerConfig) *OAuthS
 			"https://www.example.com/callback",
 		},
 	}
-	deps := &OAuthProcessDependencies{
-		KubeClient:              fakekube.NewSimpleClientset(),
-		OAuthClientClient:       fakeoauthclient.NewSimpleClientset(client).OauthV1().OAuthClients(),
-		BootstrapUserDataGetter: disabledBootstrapUser{},
-		GroupInformer:           userinformer.NewSharedInformerFactory(fakeuserclient.NewSimpleClientset(), 30*time.Second).User().V1().Groups(),
+	userClientset := fakeuserclient.NewSimpleClientset()
+	// a real API server assigns the metadata UID on create, the fake does
+	// not: without it the session stores an empty user UID and every
+	// AuthenticateRequest rejects the cookie it issued
+	userClientset.PrependReactor("create", "users", func(action clienttesting.Action) (handled bool, obj runtime.Object, err error) {
+		create, ok := action.(clienttesting.CreateAction)
+		if !ok {
+			return false, action.(interface{ GetObject() runtime.Object }).GetObject(), nil
+		}
+		if user, ok := create.GetObject().(*userapi.User); ok && len(user.UID) == 0 {
+			user.UID = types.UID("uid-" + user.Name)
+		}
+		return false, create.GetObject(), nil
+	})
+	userInformerFactory := userinformer.NewSharedInformerFactory(userClientset, 30*time.Second)
+	// the group informer must run for the group mapper's cache sync wait,
+	// which a login through the mux reaches. The informer is registered on
+	// first access, so it is taken before Start.
+	groupInformer := userInformerFactory.User().V1().Groups()
+	// informer registration is lazy: it happens on the first Informer call,
+	// so the informer is forced before Start or the factory starts nothing.
+	// The ByUser index is what the group mapper reads, added before Start as
+	// production does.
+	if err := groupInformer.Informer().AddIndexers(cache.Indexers{
+		usercache.ByUserIndexName: usercache.ByUserIndexKeys,
+	}); err != nil {
+		t.Fatal(err)
 	}
-	serverConfig := &OAuthServerConfig{
+	informersStop := make(chan struct{})
+	t.Cleanup(func() { close(informersStop) })
+	userInformerFactory.Start(informersStop)
+	for informerType, synced := range userInformerFactory.WaitForCacheSync(informersStop) {
+		if !synced {
+			t.Fatalf("%s informer cache never synced", informerType)
+		}
+	}
+	kubeClientset := fakekube.NewSimpleClientset()
+	oauthClientset := fakeoauthclient.NewSimpleClientset(client)
+	deps := &OAuthProcessDependencies{
+		KubeClient:                     kubeClientset,
+		OAuthClientClient:              oauthClientset.OauthV1().OAuthClients(),
+		OAuthClientAuthorizationClient: oauthClientset.OauthV1().OAuthClientAuthorizations(),
+		OAuthAuthorizeTokenClient:      oauthClientset.OauthV1().OAuthAuthorizeTokens(),
+		OAuthAccessTokenClient:         oauthClientset.OauthV1().OAuthAccessTokens(),
+		BootstrapUserDataGetter:        disabledBootstrapUser{},
+		// a login-capable IdP provisions users and identities through the
+		// identity mapper, so the user clientset must be wired, not only the
+		// group informer
+		UserClient:                userClientset.UserV1().Users(),
+		GroupClient:               userClientset.UserV1().Groups(),
+		GroupLister:               userInformerFactory.User().V1().Groups().Lister(),
+		IdentityClient:            userClientset.UserV1().Identities(),
+		UserIdentityMappingClient: userClientset.UserV1().UserIdentityMappings(),
+		GroupInformer:             groupInformer,
+	}
+	return &OAuthServerConfig{
 		ExtraOAuthConfig: ExtraOAuthConfig{
 			Process:     deps,
 			Options:     initial.OAuthConfig,
 			SessionAuth: newTestSessionAuth(),
 		},
 	}
+}
+
+// newReloadTestServer builds a server config whose mux serves the initial
+// generation through the swappable handler, the same wiring
+// buildHandlerChainForOAuth performs.
+func newReloadTestServer(t *testing.T, initial *osinv1.OsinServerConfig) *OAuthServerConfig {
+	t.Helper()
+	serverConfig := newReloadTestServerConfig(t, initial)
 	mux, err := serverConfig.WithOAuth(http.NotFoundHandler())
 	if err != nil {
 		t.Fatal(err)
@@ -159,6 +225,96 @@ func newReloadTestReloader(t *testing.T, serverConfig *OAuthServerConfig, initia
 		t.Fatal(err)
 	}
 	return NewConfigReloader(path, serverConfig.ExtraOAuthConfig.Process, serverConfig, decoded), decoded
+}
+
+// newReloadTestServerWithFileSessions builds the initial generation
+// through the real candidate constructor, so the serving session store
+// holds the file's key material: a login through the mux issues cookies
+// the reload flow itself must consume.
+func newReloadTestServerWithFileSessions(t *testing.T, initial *osinv1.OsinServerConfig) *OAuthServerConfig {
+	t.Helper()
+	serverConfig := newReloadTestServerConfig(t, initial)
+	decoded, err := DecodeOsinServerConfig(serializeReloadTestConfig(t, initial))
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra, err := newExtraOAuthConfig(serverConfig.ExtraOAuthConfig.Process, decoded.OAuthConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConfig.ExtraOAuthConfig = *extra
+	mux, err := serverConfig.WithOAuth(http.NotFoundHandler())
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConfig.startingHandler = http.NotFoundHandler()
+	serverConfig.oauthHandler = newSwappableHandler(&generation{
+		handler:          mux,
+		preservedHeaders: headers.List(&initial.OAuthConfig),
+	})
+	serverConfig.idpClientCA = newIDPClientCABundle(nil)
+	serverConfig.idpClientCA.set(serverConfig.idpClientCAContent)
+	return serverConfig
+}
+
+// loginForSessionCookie completes a password login through the given
+// handler and returns the session cookie the generation issued. The
+// credentials are the ones of the htpasswd fixture the wired tests use.
+func loginForSessionCookie(t *testing.T, h http.Handler) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/login?then=/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected the login form, got %d", rec.Code)
+	}
+	csrfValue := loginFormCSRFValue(t, rec.Body.String())
+	csrfCookie := ""
+	for _, c := range rec.Header()["Set-Cookie"] {
+		if strings.HasPrefix(c, "csrf=") {
+			csrfCookie = strings.Split(c, ";")[0]
+		}
+	}
+	form := url.Values{}
+	form.Set("then", "/")
+	form.Set("csrf", csrfValue)
+	form.Set("username", "user1")
+	form.Set("password", "password")
+	req := httptest.NewRequest("POST", "/login", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Cookie", csrfCookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	for _, c := range rec.Header()["Set-Cookie"] {
+		if strings.HasPrefix(c, "ssn=") {
+			return strings.Split(c, ";")[0]
+		}
+	}
+	t.Fatalf("the login must issue a session cookie, got %d with cookies %v", rec.Code, rec.Header()["Set-Cookie"])
+	return ""
+}
+
+func loginFormCSRFValue(t *testing.T, form string) string {
+	t.Helper()
+	m := regexp.MustCompile(`name="csrf"[^>]*value="([^"]+)"`).FindStringSubmatch(form)
+	if m == nil {
+		t.Fatal("the login form carries no CSRF token")
+	}
+	return m[1]
+}
+
+// authorizeWithSessionCookie drives the authorize flow through the given
+// handler with the session cookie. It reports whether the generation
+// consumed the session: an authenticated session reaches the client
+// callback with a code, an undecodable cookie falls back to the login
+// redirect. A consumed cookie is invalidated by the flow, so each check
+// needs a freshly issued one.
+func authorizeWithSessionCookie(t *testing.T, h http.Handler, cookie string) bool {
+	t.Helper()
+	req := httptest.NewRequest("GET", reloadTestAuthorizeURL, nil)
+	req.Header.Set("Cookie", cookie)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec.Code == http.StatusFound && strings.HasPrefix(rec.Header().Get("Location"), "https://www.example.com/callback?code=")
 }
 
 // serveAuthorize drives the authorize flow. One login provider redirects to
@@ -305,6 +461,179 @@ func TestConfigReloaderRejectedCandidateLeavesAdvertisedClientCA(t *testing.T) {
 	}
 }
 
+// TestWithOAuthRejectsConflictingProviderRoutes verifies that provider
+// names whose normalized routes collide or escape the route prefix fail
+// construction with an error instead of panicking the mux.
+func TestWithOAuthRejectsConflictingProviderRoutes(t *testing.T) {
+	tests := []struct {
+		name      string
+		providers []osinv1.IdentityProvider
+	}{
+		{"names normalizing to the same route", []osinv1.IdentityProvider{denyAllProvider("a"), denyAllProvider("a/")}},
+		{"name escaping the login prefix", []osinv1.IdentityProvider{denyAllProvider("first"), denyAllProvider("..")}},
+		{"duplicate provider names", []osinv1.IdentityProvider{denyAllProvider("a"), denyAllProvider("a")}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			serverConfig := newReloadTestServerConfig(t, newReloadTestConfig(tt.providers...))
+			if _, err := serverConfig.WithOAuth(http.NotFoundHandler()); err == nil {
+				t.Fatal("expected an error for conflicting provider routes")
+			}
+		})
+	}
+}
+
+// TestConfigReloaderRejectsConflictingProviderRoutes verifies that a
+// candidate whose provider routes collide is rejected and the previous
+// generation keeps serving.
+func TestConfigReloaderRejectsConflictingProviderRoutes(t *testing.T) {
+	initial := newReloadTestConfig(denyAllProvider("first"))
+	serverConfig := newReloadTestServer(t, initial)
+	reloader, _ := newReloadTestReloader(t, serverConfig, initial)
+
+	colliding := newReloadTestConfig(denyAllProvider("a"), denyAllProvider("a/"))
+	writeReloadTestConfig(t, reloader.configPath, colliding)
+	if err := reloader.reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	assertSingleProviderGeneration(t, serverConfig.oauthHandler)
+
+	duplicate := newReloadTestConfig(denyAllProvider("b"), denyAllProvider("b"))
+	writeReloadTestConfig(t, reloader.configPath, duplicate)
+	if err := reloader.reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	assertSingleProviderGeneration(t, serverConfig.oauthHandler)
+}
+
+// TestConfigReloaderKeepsSessionsAcrossUnrelatedChange verifies that a
+// reload which does not touch the session secrets file keeps existing
+// sessions: the cookie the pre-reload generation issued must still
+// authenticate through the reloaded generation.
+func TestConfigReloaderKeepsSessionsAcrossUnrelatedChange(t *testing.T) {
+	secretsFile := filepath.Join(t.TempDir(), "session-secrets.yaml")
+	writeSessionSecretsFile(t, secretsFile, strings.Repeat("a", 32), strings.Repeat("b", 32))
+	htpasswdFile := filepath.Join(t.TempDir(), "users.htpasswd")
+	writeFile(t, htpasswdFile, []byte("user1:$apr1$6TMtuxUJ$0M76TkGjp0qVg/e7rfk22.\n"))
+
+	initial := newReloadTestConfig(htpasswdProvider("htpasswd", htpasswdFile))
+	initial.OAuthConfig.SessionConfig.SessionName = "ssn"
+	initial.OAuthConfig.SessionConfig.SessionMaxAgeSeconds = 3600
+	initial.OAuthConfig.SessionConfig.SessionSecretsFile = secretsFile
+	serverConfig := newReloadTestServerWithFileSessions(t, initial)
+	reloader, _ := newReloadTestReloader(t, serverConfig, initial)
+	cookie := loginForSessionCookie(t, serverConfig.oauthHandler)
+
+	updated := newReloadTestConfig(htpasswdProvider("htpasswd", htpasswdFile), denyAllProvider("second"))
+	updated.OAuthConfig.SessionConfig = initial.OAuthConfig.SessionConfig
+	writeReloadTestConfig(t, reloader.configPath, updated)
+	if err := reloader.reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	if !authorizeWithSessionCookie(t, serverConfig.oauthHandler, cookie) {
+		t.Fatal("a cookie issued before an unrelated reload must still authenticate through the reloaded generation")
+	}
+}
+
+// TestConfigReloaderAppliesSessionSecretsRotation verifies that a
+// rotation of the session secrets file reaches the store the reloaded
+// generation serves: an old-key cookie decodes through the fallback pair,
+// a newly issued cookie uses the new primary key, and dropping the
+// fallback ends the old key.
+func TestConfigReloaderAppliesSessionSecretsRotation(t *testing.T) {
+	secretsFile := filepath.Join(t.TempDir(), "session-secrets.yaml")
+	oldAuth, oldEnc := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	newAuth, newEnc := strings.Repeat("c", 32), strings.Repeat("d", 32)
+	writeSessionSecretsFile(t, secretsFile, oldAuth, oldEnc)
+	htpasswdFile := filepath.Join(t.TempDir(), "users.htpasswd")
+	writeFile(t, htpasswdFile, []byte("user1:$apr1$6TMtuxUJ$0M76TkGjp0qVg/e7rfk22.\n"))
+
+	initial := newReloadTestConfig(htpasswdProvider("htpasswd", htpasswdFile))
+	initial.OAuthConfig.SessionConfig.SessionName = "ssn"
+	initial.OAuthConfig.SessionConfig.SessionMaxAgeSeconds = 3600
+	initial.OAuthConfig.SessionConfig.SessionSecretsFile = secretsFile
+	serverConfig := newReloadTestServerWithFileSessions(t, initial)
+	reloader, _ := newReloadTestReloader(t, serverConfig, initial)
+	// the authorize flow invalidates a cookie it consumes, so the negative
+	// check later keeps an unconsumed old-key cookie
+	consumedCookie := loginForSessionCookie(t, serverConfig.oauthHandler)
+	keptCookie := loginForSessionCookie(t, serverConfig.oauthHandler)
+
+	// the rotation moves the new key first and keeps the old one as a
+	// fallback, the shape that lets existing sessions survive
+	writeSessionSecretsPairs(t, secretsFile, [2]string{newAuth, newEnc}, [2]string{oldAuth, oldEnc})
+	// the second provider is not password-based, so the login form keeps
+	// its single-provider route and the reloaded generation can issue a
+	// fresh cookie
+	updated := newReloadTestConfig(htpasswdProvider("htpasswd", htpasswdFile), requestHeaderProvider("rh"))
+	updated.OAuthConfig.SessionConfig = initial.OAuthConfig.SessionConfig
+	writeReloadTestConfig(t, reloader.configPath, updated)
+	if err := reloader.reload(); err != nil {
+		t.Fatal(err)
+	}
+	if !authorizeWithSessionCookie(t, serverConfig.oauthHandler, consumedCookie) {
+		t.Fatal("an old-key cookie must still authenticate through the fallback pair of the reloaded generation")
+	}
+
+	newCookie := loginForSessionCookie(t, serverConfig.oauthHandler)
+
+	// dropping the fallback leaves the new primary alone: a newly issued
+	// cookie survives it, an old-key cookie does not
+	writeSessionSecretsFile(t, secretsFile, newAuth, newEnc)
+	writeReloadTestConfig(t, reloader.configPath, updated)
+	if err := reloader.reload(); err != nil {
+		t.Fatal(err)
+	}
+	if !authorizeWithSessionCookie(t, serverConfig.oauthHandler, newCookie) {
+		t.Fatal("a cookie issued by the rotated generation must authenticate through the new primary key")
+	}
+	if authorizeWithSessionCookie(t, serverConfig.oauthHandler, keptCookie) {
+		t.Fatal("an old-key cookie must stop authenticating once the fallback is dropped")
+	}
+}
+
+// TestConfigReloaderAppliesSessionSecretsRotationWithEqualConfig verifies
+// that rotating the session secrets file applies even when oauthConfig is
+// byte-identical, and the rotation reaches the store the reloaded
+// generation serves: the skip decision compares the resolved key material,
+// not only the configuration section, and an old-key cookie still
+// authenticates through the fallback pair.
+func TestConfigReloaderAppliesSessionSecretsRotationWithEqualConfig(t *testing.T) {
+	secretsFile := filepath.Join(t.TempDir(), "session-secrets.yaml")
+	writeSessionSecretsFile(t, secretsFile, strings.Repeat("a", 32), strings.Repeat("b", 32))
+	htpasswdFile := filepath.Join(t.TempDir(), "users.htpasswd")
+	writeFile(t, htpasswdFile, []byte("user1:$apr1$6TMtuxUJ$0M76TkGjp0qVg/e7rfk22.\n"))
+
+	initial := newReloadTestConfig(htpasswdProvider("htpasswd", htpasswdFile))
+	initial.OAuthConfig.SessionConfig.SessionName = "ssn"
+	initial.OAuthConfig.SessionConfig.SessionMaxAgeSeconds = 3600
+	initial.OAuthConfig.SessionConfig.SessionSecretsFile = secretsFile
+	serverConfig := newReloadTestServerWithFileSessions(t, initial)
+	reloader, _ := newReloadTestReloader(t, serverConfig, initial)
+	cookie := loginForSessionCookie(t, serverConfig.oauthHandler)
+
+	writeSessionSecretsPairs(t, secretsFile,
+		[2]string{strings.Repeat("c", 32), strings.Repeat("d", 32)},
+		[2]string{strings.Repeat("a", 32), strings.Repeat("b", 32)})
+	// oauthConfig stays byte-identical, only the file content rotated
+	writeReloadTestConfig(t, reloader.configPath, initial)
+	skippedBefore := reloadCounterValue(t, metrics.ConfigReloadSkipped)
+	reloadCounterDelta(t, metrics.ConfigReloadApplied, func() {
+		if err := reloader.reload(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if got := reloadCounterValue(t, metrics.ConfigReloadSkipped); got != skippedBefore {
+		t.Fatalf("a rotated secrets file behind an equal oauthConfig must not be skipped, got %d skipped outcomes", got-skippedBefore)
+	}
+	if !authorizeWithSessionCookie(t, serverConfig.oauthHandler, cookie) {
+		t.Fatal("an old-key cookie must still authenticate through the fallback pair of the generation the equal-config rotation applied")
+	}
+}
+
 // blockingBootstrapUser blocks its IsEnabled call until unblocked, the
 // stall the vendored context.TODO request can produce.
 type blockingBootstrapUser struct {
@@ -350,6 +679,180 @@ func TestBootstrapUserEnabledBoundsStalledCheck(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("a stalled bootstrap user check must not block the candidate forever")
+	}
+}
+
+// htpasswdProvider builds a password login provider backed by an htpasswd
+// file, whose absence makes candidate construction fail transiently.
+func htpasswdProvider(name, file string) osinv1.IdentityProvider {
+	return osinv1.IdentityProvider{
+		Name:          name,
+		UseAsLogin:    true,
+		MappingMethod: string(identitymapper.MappingMethodClaim),
+		Provider: runtime.RawExtension{
+			Object: &osinv1.HTPasswdPasswordIdentityProvider{
+				TypeMeta: metav1.TypeMeta{
+					APIVersion: osinv1.GroupVersion.String(),
+					Kind:       "HTPasswdPasswordIdentityProvider",
+				},
+				File: file,
+			},
+		},
+	}
+}
+
+// oidcChallengerProvider builds an OAuth identity provider, which
+// claims a callback route and serves it without needing a login session.
+func oidcChallengerProvider(name string) osinv1.IdentityProvider {
+	return osinv1.IdentityProvider{
+		Name:            name,
+		UseAsChallenger: true,
+		MappingMethod:   string(identitymapper.MappingMethodClaim),
+		Provider: runtime.RawExtension{
+			Object: &osinv1.OpenIDIdentityProvider{
+				ClientID: "client-id",
+				ClientSecret: configv1.StringSource{StringSourceSpec: configv1.StringSourceSpec{
+					Value: "client-secret",
+				}},
+				URLs: osinv1.OpenIDURLs{
+					Authorize: "https://provider.com/authorize",
+					Token:     "https://provider.com/token",
+				},
+				Claims: osinv1.OpenIDClaims{
+					ID: []string{"id-claim"},
+				},
+			},
+		},
+	}
+}
+
+// TestWithOAuthAppliesDistinctRoutesToEncodingAliases verifies that two
+// provider names which decode to the same http.ServeMux segment both
+// construct and serve: the canonical segment encoding escapes % itself, so
+// ServeMux, which compares decoded segments, registers two distinct
+// patterns instead of panicking the second registration.
+func TestWithOAuthAppliesDistinctRoutesToEncodingAliases(t *testing.T) {
+	serverConfig := newReloadTestServerConfig(t, newReloadTestConfig(oidcChallengerProvider("abc"), oidcChallengerProvider("a%62c")))
+	mux, err := serverConfig.WithOAuth(http.NotFoundHandler())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"abc", "a%62c"} {
+		callbackPath := openShiftOAuthCallbackPrefix + "/" + urlSegment(name)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, callbackPath, nil))
+		if rec.Code != http.StatusInternalServerError {
+			t.Errorf("provider %q: expected its callback handler at %s, got %d", name, callbackPath, rec.Code)
+		}
+	}
+}
+
+// TestSessionSecretsNilConfigResolvesProcessSecrets verifies that a nil
+// session config resolves the process-lifetime secrets instead of
+// dereferencing the absent config: sessions disabled is a starting state,
+// not a panic.
+func TestSessionSecretsNilConfigResolvesProcessSecrets(t *testing.T) {
+	deps := &OAuthProcessDependencies{SessionSecrets: newSessionSecrets()}
+
+	secrets, err := sessionSecretsFor(deps, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(secrets, deps.SessionSecrets) {
+		t.Fatal("a nil session config must resolve the process-lifetime secrets")
+	}
+}
+
+// TestConfigReloaderWorksWithoutSessionConfig verifies that a configuration
+// without SessionConfig starts the reloader and reloads: the absent config
+// counts as no key rotation on every path, not as a nil dereference that
+// kills the reload goroutine. The observable is the preserved header list
+// of the swapped generation.
+func TestConfigReloaderWorksWithoutSessionConfig(t *testing.T) {
+	initial := reloadTestConfigWithoutSessions(requestHeaderProvider("rh", "X-Remote-User"))
+	serverConfig := newReloadTestServer(t, initial)
+	reloader, _ := newReloadTestReloader(t, serverConfig, initial)
+
+	updated := reloadTestConfigWithoutSessions(requestHeaderProvider("rh", "X-Other-User"))
+	writeReloadTestConfig(t, reloader.configPath, updated)
+	if err := reloader.reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	// an equal reload exercises the skip path, which resolves the session
+	// material of the nil config before comparing
+	if err := reloader.reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	deleter := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Del("X-Other-User")
+		serverConfig.oauthHandler.WithRestore(
+			http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if _, ok := r.Header["X-Other-User"]; ok {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.WriteHeader(http.StatusForbidden)
+			}),
+		).ServeHTTP(w, r)
+	})
+	handler := serverConfig.oauthHandler.WithPreserve(deleter)
+	req := httptest.NewRequest("GET", "/login", nil)
+	req.Header.Set("X-Other-User", "remote-user")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatal("a reload without a session config must swap the generation")
+	}
+}
+
+// reloadTestConfigWithoutSessions builds a reload test config whose
+// session config is nil, the starting state where sessions are disabled.
+func reloadTestConfigWithoutSessions(providers ...osinv1.IdentityProvider) *osinv1.OsinServerConfig {
+	config := newReloadTestConfig(providers...)
+	config.OAuthConfig.SessionConfig = nil
+	return config
+}
+
+// TestSessionSecretsStableWithoutFile verifies that the process-lifetime
+// secrets are returned for every candidate when no file is configured, so
+// an unrelated SessionConfig change never rotates the keys.
+func TestSessionSecretsStableWithoutFile(t *testing.T) {
+	deps := &OAuthProcessDependencies{SessionSecrets: newSessionSecrets()}
+
+	first, err := sessionSecretsFor(deps, &osinv1.SessionConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed, err := sessionSecretsFor(deps, &osinv1.SessionConfig{SessionMaxAgeSeconds: 300})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(first, deps.SessionSecrets) || !reflect.DeepEqual(changed, deps.SessionSecrets) {
+		t.Fatal("without a secrets file every candidate must resolve the process-lifetime secrets")
+	}
+}
+
+func writeSessionSecretsFile(t *testing.T, path, auth, enc string) {
+	writeSessionSecretsPairs(t, path, [2]string{auth, enc})
+}
+
+// writeSessionSecretsPairs writes the file with several key pairs: the
+// first is the primary the store encodes with, the rest only decode, the
+// fallback shape a rotation takes when existing sessions must survive.
+func writeSessionSecretsPairs(t *testing.T, path string, pairs ...[2]string) {
+	t.Helper()
+	secrets := &osinv1.SessionSecrets{}
+	for _, pair := range pairs {
+		secrets.Secrets = append(secrets.Secrets, osinv1.SessionSecret{Authentication: pair[0], Encryption: pair[1]})
+	}
+	data, err := helpers.WriteYAML(secrets, osinv1.Install)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1159,19 +1662,103 @@ func TestConfigReloaderAdvertisesOverlappingClientCADuringHandoff(t *testing.T) 
 	}
 }
 
-func TestConfigReloaderPreservesSessionStore(t *testing.T) {
+// TestConfigReloaderRejectsInvalidSessionSecrets verifies that a rotation
+// of the session secrets file to key material the cookie codec cannot use
+// is rejected at construction and the serving store keeps decoding
+// cookies signed with the previous keys.
+func TestConfigReloaderRejectsInvalidSessionSecrets(t *testing.T) {
+	tests := []struct {
+		name string
+		auth string
+		enc  string
+	}{
+		{"encryption key of unusable length", strings.Repeat("a", 32), strings.Repeat("b", 15)},
+		{"empty encryption key", strings.Repeat("a", 32), ""},
+		{"empty authentication key", "", strings.Repeat("b", 32)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			deps := &OAuthProcessDependencies{BootstrapUserDataGetter: disabledBootstrapUser{}}
+			secretsFile := filepath.Join(t.TempDir(), "session-secrets.yaml")
+			writeSessionSecretsFile(t, secretsFile, strings.Repeat("a", 32), strings.Repeat("b", 32))
+
+			initial := newReloadTestConfig(denyAllProvider("first"))
+			initial.OAuthConfig.SessionConfig.SessionSecretsFile = secretsFile
+			decoded, err := DecodeOsinServerConfig(serializeReloadTestConfig(t, initial))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// the serving generation is built through the real constructor, so
+			// its resolved key material is what its store consumes
+			extra, err := newExtraOAuthConfig(deps, decoded.OAuthConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			serverConfig := &OAuthServerConfig{ExtraOAuthConfig: *extra}
+			path := filepath.Join(t.TempDir(), "oauth-config.yaml")
+			writeReloadTestConfig(t, path, initial)
+			reloader := NewConfigReloader(path, deps, serverConfig, decoded)
+
+			servingStore := session.NewStore("ssn", false, extra.resolvedSessionSecrets...)
+			rec := httptest.NewRecorder()
+			if err := servingStore.Put(rec, session.Values{"user": "alice"}); err != nil {
+				t.Fatal(err)
+			}
+			cookie := rec.Header().Get("Set-Cookie")
+
+			writeSessionSecretsFile(t, secretsFile, tt.auth, tt.enc)
+			appliedBefore := reloadCounterValue(t, metrics.ConfigReloadApplied)
+			rejectedBefore := reloadCounterValue(t, metrics.ConfigReloadRejected)
+			if err := reloader.reload(); err != nil {
+				t.Fatal(err)
+			}
+			if got := reloadCounterValue(t, metrics.ConfigReloadApplied); got != appliedBefore {
+				t.Fatalf("a rotation to unusable key material must not be applied, got %d applied outcomes", got-appliedBefore)
+			}
+			if got := reloadCounterValue(t, metrics.ConfigReloadRejected); got != rejectedBefore+1 {
+				t.Fatalf("a rotation to unusable key material must be rejected, got %d rejected outcomes", got-rejectedBefore)
+			}
+
+			req := httptest.NewRequest("GET", "/", nil)
+			req.Header.Set("Cookie", cookie)
+			if user, ok := servingStore.Get(req).GetString("user"); !ok || user != "alice" {
+				t.Fatal("a rejected secrets rotation must keep the serving key material decodable")
+			}
+			if !reflect.DeepEqual(extra.resolvedSessionSecrets, reloader.currentSessionSecrets) {
+				t.Fatal("a rejected secrets rotation must leave the serving key material as the reload baseline")
+			}
+		})
+	}
+}
+
+// TestSessionSecretsSkipUnusableFallbackPair verifies that a fallback
+// pair the cookie codec cannot build does not reject the whole file: the
+// store treated it as a lost old cookie and the server served such a file
+// before the reload path. The primary pair stays strict, and the skipped
+// pair leaves the resolved material.
+func TestSessionSecretsSkipUnusableFallbackPair(t *testing.T) {
+	secretsFile := filepath.Join(t.TempDir(), "session-secrets.yaml")
+	writeSessionSecretsFile(t, secretsFile, strings.Repeat("a", 32), strings.Repeat("b", 32))
+
 	initial := newReloadTestConfig(denyAllProvider("first"))
+	initial.OAuthConfig.SessionConfig.SessionSecretsFile = secretsFile
 	serverConfig := newReloadTestServer(t, initial)
-	sessionAuth := serverConfig.ExtraOAuthConfig.SessionAuth
 	reloader, _ := newReloadTestReloader(t, serverConfig, initial)
 
-	updated := newReloadTestConfig(denyAllProvider("first"), denyAllProvider("second"))
-	writeReloadTestConfig(t, reloader.configPath, updated)
+	// a valid primary pair, a fallback pair with an unusable encryption
+	// key
+	writeSessionSecretsPairs(t, secretsFile,
+		[2]string{strings.Repeat("c", 32), strings.Repeat("d", 32)},
+		[2]string{strings.Repeat("e", 32), strings.Repeat("f", 15)})
+	appliedBefore := reloadCounterValue(t, metrics.ConfigReloadApplied)
 	if err := reloader.reload(); err != nil {
 		t.Fatal(err)
 	}
-
-	if reloader.currentSessionAuth != sessionAuth {
-		t.Fatal("an unchanged SessionConfig must keep the previous session store")
+	if got := reloadCounterValue(t, metrics.ConfigReloadApplied) - appliedBefore; got != 1 {
+		t.Fatalf("an unusable fallback pair must not reject the file the server served before, got %d applied outcomes", got)
+	}
+	want := [][]byte{[]byte(strings.Repeat("c", 32)), []byte(strings.Repeat("d", 32))}
+	if !reflect.DeepEqual(reloader.currentSessionSecrets, want) {
+		t.Fatal("the resolved material keeps the primary pair only, the unavailable fallback leaves it")
 	}
 }

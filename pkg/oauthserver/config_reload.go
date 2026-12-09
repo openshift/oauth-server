@@ -26,7 +26,6 @@ import (
 
 	metrics "github.com/openshift/oauth-server/pkg/prometheus"
 	"github.com/openshift/oauth-server/pkg/server/headers"
-	"github.com/openshift/oauth-server/pkg/server/session"
 )
 
 const proxyCAWatcherHookName = "openshift.io-StartProxyCAWatcher"
@@ -64,9 +63,13 @@ type configReloader struct {
 	// reloader refuses any configuration that changes it.
 	staticBaseline configv1.GenericAPIServerConfig
 
-	current            osinv1.OAuthConfig
-	currentSession     *osinv1.SessionConfig
-	currentSessionAuth session.SessionAuthenticator
+	current osinv1.OAuthConfig
+
+	// currentSessionSecrets is the key material resolved for the serving
+	// generation. The skip decision compares it: file content behind a path
+	// is a resolved input, so a rotation at the same path is a change even
+	// when oauthConfig stays equal.
+	currentSessionSecrets [][]byte
 
 	// runCtx is the process context received by Run. The reload-scoped
 	// watcher context derives from it, so a server shutdown stops the
@@ -92,15 +95,16 @@ type configReloader struct {
 // configuration must be the one the server was started with, so the baseline
 // and the current generation match what is being served.
 func NewConfigReloader(configPath string, deps *OAuthProcessDependencies, serverConfig *OAuthServerConfig, initial *osinv1.OsinServerConfig) *configReloader {
+	// the comparison baseline is the key material the serving store was
+	// built from, not a fresh read of the file
 	return &configReloader{
-		configPath:         configPath,
-		deps:               deps,
-		serverConfig:       serverConfig,
-		staticBaseline:     initial.GenericAPIServerConfig,
-		current:            initial.OAuthConfig,
-		currentSession:     initial.OAuthConfig.SessionConfig,
-		currentSessionAuth: serverConfig.ExtraOAuthConfig.SessionAuth,
-		eventNamespace:     podNamespaceFromFile(),
+		configPath:            configPath,
+		deps:                  deps,
+		serverConfig:          serverConfig,
+		staticBaseline:        initial.GenericAPIServerConfig,
+		current:               initial.OAuthConfig,
+		currentSessionSecrets: serverConfig.ExtraOAuthConfig.resolvedSessionSecrets,
+		eventNamespace:        podNamespaceFromFile(),
 	}
 }
 
@@ -220,6 +224,22 @@ func (r *configReloader) handleWatchEvent(e fsnotify.Event, w *fsnotify.Watcher)
 	return nil
 }
 
+// sessionSecretsRotated reports whether the key material behind the
+// session secrets file changed while oauthConfig stayed equal. An
+// unreadable file counts as rotated: equality cannot be proven, so the
+// reload proceeds and construction decides. A nil SessionConfig disables
+// sessions and rotates nothing.
+func (r *configReloader) sessionSecretsRotated(config osinv1.OAuthConfig) bool {
+	if config.SessionConfig == nil || len(config.SessionConfig.SessionSecretsFile) == 0 {
+		return false
+	}
+	secrets, err := sessionSecretsFor(r.deps, config.SessionConfig)
+	if err != nil {
+		return true
+	}
+	return !reflect.DeepEqual(secrets, r.currentSessionSecrets)
+}
+
 // reload applies one reload attempt. A rejected or skipped attempt returns nil
 // and keeps the serving generation. A read or decode failure of the file
 // itself returns an error, because the watcher must retry it.
@@ -244,7 +264,7 @@ func (r *configReloader) reload() error {
 		return nil
 	}
 
-	if reflect.DeepEqual(newConfig.OAuthConfig, r.current) {
+	if reflect.DeepEqual(newConfig.OAuthConfig, r.current) && !r.sessionSecretsRotated(newConfig.OAuthConfig) {
 		metrics.RecordConfigReload(metrics.ConfigReloadSkipped)
 		klog.V(4).InfoS("configuration unchanged, skipping reload", "path", r.configPath)
 		return nil
@@ -259,13 +279,6 @@ func (r *configReloader) reload() error {
 		r.recordEvent(corev1.EventTypeWarning, "OAuthConfigRejected",
 			fmt.Sprintf("invalid oauthConfig rejected, keeping the last valid configuration: %v; serving oauthConfig digest %s", err, servingDigest))
 		return nil
-	}
-
-	// an unchanged SessionConfig keeps the previous session store, so
-	// existing sessions survive the reload. A changed SessionConfig
-	// invalidates them by design.
-	if r.currentSession != nil && reflect.DeepEqual(newConfig.OAuthConfig.SessionConfig, r.currentSession) {
-		extra.SessionAuth = r.currentSessionAuth
 	}
 
 	newServerConfig := &OAuthServerConfig{
@@ -301,8 +314,9 @@ func (r *configReloader) reload() error {
 		}
 	}
 	r.current = newConfig.OAuthConfig
-	r.currentSession = newConfig.OAuthConfig.SessionConfig
-	r.currentSessionAuth = extra.SessionAuth
+	// the comparison basis of the next reload is the key material this
+	// generation's store was built from, captured with the construction
+	r.currentSessionSecrets = extra.resolvedSessionSecrets
 	// the advertised IdP client CA bundle swaps with the generation: a
 	// rejected candidate must leave the advertised CAs untouched. The mux
 	// waits for the handshake to serve the new bundle, so a client

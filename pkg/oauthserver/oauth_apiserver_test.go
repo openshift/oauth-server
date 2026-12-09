@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,13 +18,21 @@ import (
 	genericapiserver "k8s.io/apiserver/pkg/server"
 )
 
-func TestGetDefaultSessionSecrets(t *testing.T) {
-	secrets, err := getSessionSecrets("")
-	if err != nil {
-		t.Errorf("Unexpected error: %v", err)
+func TestGetSessionSecretsWithoutFile(t *testing.T) {
+	if _, err := getSessionSecrets(""); err == nil {
+		t.Error("expected an error when no sessionSecretsFile is configured")
 	}
+}
+
+func TestNewSessionSecrets(t *testing.T) {
+	secrets := newSessionSecrets()
 	if len(secrets) != 2 {
-		t.Errorf("Expected 2 secrets, got: %#v", secrets)
+		t.Fatalf("expected a signing and an encryption secret, got %d", len(secrets))
+	}
+	for _, secret := range secrets {
+		if len(secret) == 0 {
+			t.Fatal("expected non-empty generated secrets")
+		}
 	}
 }
 
@@ -185,11 +194,11 @@ func TestGetValidSessionSecretsFile(t *testing.T) {
 
 	secrets := &osinv1.SessionSecrets{
 		Secrets: []osinv1.SessionSecret{
-			{Authentication: "a1", Encryption: "e1"},
-			{Authentication: "a2", Encryption: "e2"},
+			{Authentication: strings.Repeat("a", 32), Encryption: strings.Repeat("e", 32)},
+			{Authentication: strings.Repeat("b", 32), Encryption: strings.Repeat("f", 32)},
 		},
 	}
-	expectedSecrets := [][]byte{[]byte("a1"), []byte("e1"), []byte("a2"), []byte("e2")}
+	expectedSecrets := [][]byte{[]byte(strings.Repeat("a", 32)), []byte(strings.Repeat("e", 32)), []byte(strings.Repeat("b", 32)), []byte(strings.Repeat("f", 32))}
 
 	yaml, err := helpers.WriteYAML(secrets, osinv1.Install)
 	if err != nil {

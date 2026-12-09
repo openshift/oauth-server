@@ -186,6 +186,10 @@ func TestWithOAuth_loginProviders(t *testing.T) {
 				newLoginProvider("idp-no-spaces"),
 				newLoginProvider("idp%20with%20spaces"),
 			},
+			// the route escapes % itself, so the client sends %25 for a literal %
+			clientPathEscapeFunc: func(path string) string {
+				return strings.ReplaceAll(path, "%", "%25")
+			},
 		},
 		{
 			name: "multiple oauth providers",
@@ -216,6 +220,10 @@ func TestWithOAuth_loginProviders(t *testing.T) {
 			providers: []osinv1.IdentityProvider{
 				newOAuthProvider("idp-no-spaces"),
 				newOAuthProvider("idp%20with%20spaces"),
+			},
+			// the route escapes % itself, so the client sends %25 for a literal %
+			clientPathEscapeFunc: func(path string) string {
+				return strings.ReplaceAll(path, "%", "%25")
 			},
 		},
 		{
@@ -285,7 +293,11 @@ func TestWithOAuth_loginProviders(t *testing.T) {
 					callLogin(t, &p, h, loginPath)
 
 				} else if p.UseAsChallenger {
-					callChallenger(t, &p, h)
+					callbackPath := path.Join("/oauth2callback", p.Name)
+					if tt.clientPathEscapeFunc != nil {
+						callbackPath = tt.clientPathEscapeFunc(callbackPath)
+					}
+					callChallenger(t, &p, h, callbackPath)
 
 				} else {
 					t.Fatalf("provider '%s' neither login nor challenger", p.Name)
@@ -325,11 +337,10 @@ func callLogin(t *testing.T, p *osinv1.IdentityProvider, h http.Handler, loginPa
 	}
 }
 
-func callChallenger(t *testing.T, p *osinv1.IdentityProvider, h http.Handler) {
+func callChallenger(t *testing.T, p *osinv1.IdentityProvider, h http.Handler, callbackPath string) {
 	// we expect a 500 because this won't be a valid oauth request; but this is
 	// enough to validate that the handler was set up correctly
 	expectedStatus := http.StatusInternalServerError
-	path := path.Join("/oauth2callback", p.Name)
 
 	for _, method := range []string{
 		http.MethodGet,
@@ -342,9 +353,9 @@ func callChallenger(t *testing.T, p *osinv1.IdentityProvider, h http.Handler) {
 		http.MethodOptions,
 		http.MethodTrace,
 	} {
-		t.Logf("sending '%s %s' to provider '%s'", method, path, p.Name)
+		t.Logf("sending '%s %s' to provider '%s'", method, callbackPath, p.Name)
 		rec := httptest.NewRecorder()
-		req, err := http.NewRequest(method, path, nil)
+		req, err := http.NewRequest(method, callbackPath, nil)
 		if err != nil {
 			t.Fatalf("error while creating request: %v", err)
 		}
