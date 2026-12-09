@@ -3098,3 +3098,103 @@ func TestConfigReloaderRetriesBootstrapCheckTimeout(t *testing.T) {
 		t.Fatalf("expected the selection page naming the second provider after the retry, got %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+// TestDerivedRoutesClaimsAdversarialNamesSafely verifies the route claim
+// over an adversarial corpus of provider names, not only over the pairs
+// the reviews found. A decoder has many representations of the same value,
+// so the class holds when every corpus name either claims a route that
+// stays under the prefix or rejects the candidate, no claim panics, and
+// the required distinct pairs never collapse onto one route. A regression
+// in the canonical segment encoding turns a required distinct pair into a
+// rejection or a shared route, and this test fails.
+// The colliding pairs join to one cleaned path, so only a shared registry
+// can catch them: there the second claim must reject, while the distinct
+// pairs must claim together on one registry.
+func TestDerivedRoutesClaimsAdversarialNamesSafely(t *testing.T) {
+	corpus := []string{
+		"abc", "a%62c", "a%2562c",
+		"a b", "a%20b", "a+b",
+		"a/b", "a%2Fb", "a//b",
+		".", "..", "a/..", "../a",
+		"{a}", "a{b}c", "{", "}",
+		"café", "caf%C3%A9",
+		"a\tb", "a\nb",
+		"ABC", "abc", "",
+	}
+	requiredDistinct := [][2]string{
+		{"abc", "a%62c"},
+		{"a b", "a%20b"},
+		{"a/b", "a%2Fb"},
+		{"café", "caf%C3%A9"},
+		{"ABC", "abc"},
+	}
+	requiredRejected := []string{"", ".", "..", "a/..", "../a", "a/../b"}
+	// pairs whose segments join to the same cleaned path: a fresh registry
+	// per name accepts both, only a shared registry exposes the collision
+	requiredColliding := [][2]string{
+		{"a/b", "a//b"},
+	}
+
+	for _, prefix := range []string{openShiftLoginPrefix, openShiftOAuthCallbackPrefix} {
+		claimed := map[string]string{} // provider name -> route
+		for _, name := range corpus {
+			d := newDerivedRoutes()
+			route, err := d.claim(prefix, name)
+			if err != nil {
+				continue
+			}
+			if !strings.HasPrefix(route, prefix+"/") {
+				t.Errorf("%s: provider %q claimed route %q outside the prefix", prefix, name, route)
+			}
+			claimed[name] = route
+		}
+		for _, pair := range requiredDistinct {
+			first, second := pair[0], pair[1]
+			firstRoute, ok := claimed[first]
+			if !ok {
+				t.Errorf("%s: provider %q must claim a route, got rejected", prefix, first)
+				continue
+			}
+			secondRoute, ok := claimed[second]
+			if !ok {
+				t.Errorf("%s: provider %q must claim a route, got rejected", prefix, second)
+				continue
+			}
+			if firstRoute == secondRoute {
+				t.Errorf("%s: providers %q and %q collapsed onto the same route %q", prefix, first, second, firstRoute)
+			}
+		}
+		for _, name := range requiredRejected {
+			d := newDerivedRoutes()
+			if route, err := d.claim(prefix, name); err == nil {
+				t.Errorf("%s: provider %q must reject, claimed %q instead", prefix, name, route)
+			}
+		}
+		// the distinct pairs must coexist on one registry: both names claim
+		// through the same derivedRoutes, a second genuinely distinct route
+		// must not reject
+		for _, pair := range requiredDistinct {
+			d := newDerivedRoutes()
+			if _, err := d.claim(prefix, pair[0]); err != nil {
+				t.Errorf("%s: provider %q must claim a route on a shared registry, got %v", prefix, pair[0], err)
+				continue
+			}
+			if _, err := d.claim(prefix, pair[1]); err != nil {
+				t.Errorf("%s: providers %q and %q must coexist on one registry, %q rejected with %v", prefix, pair[0], pair[1], pair[1], err)
+			}
+		}
+		// the colliding pairs join to the same cleaned path: the second
+		// claim must reject on a shared registry whose first route is
+		// already taken, or two providers would serve the same route
+		for _, pair := range requiredColliding {
+			d := newDerivedRoutes()
+			if _, err := d.claim(prefix, pair[0]); err != nil {
+				t.Errorf("%s: provider %q must claim a route on a shared registry, got %v", prefix, pair[0], err)
+				continue
+			}
+			if route, err := d.claim(prefix, pair[1]); err == nil {
+				t.Errorf("%s: provider %q must reject on a registry that already serves the route of %q, claimed %q instead", prefix, pair[1], pair[0], route)
+			}
+		}
+	}
+}
