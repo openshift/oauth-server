@@ -320,6 +320,7 @@ func (r *configReloader) watchConfigFile(stopCh <-chan struct{}) error {
 	// or decode failure must reach the retry loop, or a file that becomes
 	// readable without a new event would leave the old config serving
 	// indefinitely
+	klog.InfoS("loading initial oauth configuration", "path", r.configPath)
 	if err := r.reload(); err != nil {
 		return fmt.Errorf("initial config reload failed: %w", err)
 	}
@@ -405,6 +406,7 @@ func (r *configReloader) syncServingSecretsWatch(w *fsnotify.Watcher) error {
 			// registration produced no event: re-check the material the serving
 			// store was built from, so the change reaches the reload path anyway
 			if r.sessionSecretsRotated(r.current) {
+				klog.InfoS("session secrets rotation detected after watch registration, reloading", "file", desired)
 				if err := r.reload(); err != nil {
 					return fmt.Errorf("session secrets rotation after watch registration: %w", err)
 				}
@@ -490,6 +492,8 @@ func transientCandidateError(err error) bool {
 // not lost, and a reload failure is returned: the retry loop must re-read
 // a file that may become readable without a new event.
 func (r *configReloader) handleWatchEvent(e fsnotify.Event, w *fsnotify.Watcher, path string) error {
+	klog.InfoS("oauth configuration change detected", "event", e.Op.String(), "file", e.Name)
+	klog.V(4).InfoS("handling watch event", "event", e.String(), "reloadPath", path, "watchedSecretsPath", r.currentWatchedSecretsPath())
 	if e.Has(fsnotify.Remove) || e.Has(fsnotify.Rename) {
 		if err := w.Remove(path); err != nil && !errors.Is(err, fsnotify.ErrNonExistentWatch) {
 			klog.InfoS("Failed to remove file watch, it may have been deleted", "file", path, "err", err)
@@ -531,6 +535,8 @@ func (r *configReloader) reload() error {
 		metrics.RecordConfigReload(metrics.ConfigReloadReadErr)
 		return err
 	}
+	newDigest := oauthConfigDigest(newConfig.OAuthConfig)
+	klog.V(4).InfoS("reload candidate decoded", "path", r.configPath, "bytes", len(data), "candidateDigest", newDigest, "servingDigest", oauthConfigDigest(r.current))
 
 	if !reflect.DeepEqual(newConfig.GenericAPIServerConfig, r.staticBaseline) {
 		metrics.RecordConfigReload(metrics.ConfigReloadRefused)
@@ -546,13 +552,12 @@ func (r *configReloader) reload() error {
 
 	if reflect.DeepEqual(newConfig.OAuthConfig, r.current) && !r.sessionSecretsRotated(newConfig.OAuthConfig) {
 		metrics.RecordConfigReload(metrics.ConfigReloadSkipped)
-		klog.V(4).InfoS("configuration unchanged, skipping reload", "path", r.configPath)
+		klog.V(4).InfoS("configuration unchanged, skipping reload", "path", r.configPath, "candidateDigest", newDigest)
 		// the file matches the serving generation: no candidate is pending
 		r.setPendingSecretsPath("")
 		return nil
 	}
 
-	newDigest := oauthConfigDigest(newConfig.OAuthConfig)
 	extra, err := newExtraOAuthConfig(r.deps, newConfig.OAuthConfig)
 	if err != nil {
 		r.setPendingCandidateSecrets(newConfig.OAuthConfig)
