@@ -117,12 +117,18 @@ func TestWithOAuth_loginProviders(t *testing.T) {
 
 	oauthServerConfig := oauthserver.OAuthServerConfig{
 		ExtraOAuthConfig: oauthserver.ExtraOAuthConfig{
-			Process: &oauthserver.OAuthProcessDependencies{
-				KubeClient:              kubeClient,
-				OAuthClientClient:       oauthClient,
-				BootstrapUserDataGetter: kubeAdminIDP,
-				GroupInformer:           informer.User().V1().Groups(),
-			},
+			Process: func() *oauthserver.OAuthProcessDependencies {
+				deps := &oauthserver.OAuthProcessDependencies{
+					KubeClient:              kubeClient,
+					OAuthClientClient:       oauthClient,
+					BootstrapUserDataGetter: kubeAdminIDP,
+					GroupInformer:           informer.User().V1().Groups(),
+				}
+				// the route client is only read when resolving route references, which these tests never do
+				deps.ServiceAccountClientGetters = oauthserver.NewServiceAccountClientGetters(
+					kubeClient.CoreV1(), kubeClient.CoreV1().Events(""), nil, oauthClient)
+				return deps
+			}(),
 			SessionAuth: session.NewAuthenticator(nil, 10*time.Minute),
 		},
 	}

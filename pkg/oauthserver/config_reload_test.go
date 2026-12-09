@@ -7,23 +7,26 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"github.com/fsnotify/fsnotify"
-	configv1 "github.com/openshift/api/config/v1"
-	oauthv1 "github.com/openshift/api/oauth/v1"
-	osinv1 "github.com/openshift/api/osin/v1"
-	userapi "github.com/openshift/api/user/v1"
-	fakeoauthclient "github.com/openshift/client-go/oauth/clientset/versioned/fake"
-	fakeuserclient "github.com/openshift/client-go/user/clientset/versioned/fake"
-	userinformer "github.com/openshift/client-go/user/informers/externalversions"
-	bootstrap "github.com/openshift/library-go/pkg/authentication/bootstrapauthenticator"
-	"github.com/openshift/library-go/pkg/config/helpers"
-	usercache "github.com/openshift/library-go/pkg/oauth/usercache"
-	metrics "github.com/openshift/oauth-server/pkg/prometheus"
-	"github.com/openshift/oauth-server/pkg/server/headers"
-	"github.com/openshift/oauth-server/pkg/server/session"
-	"github.com/openshift/oauth-server/pkg/userregistry/identitymapper"
 	"io"
 	"io/fs"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	goruntime "runtime"
+
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/fsnotify/fsnotify"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -34,20 +37,22 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/component-base/metrics/legacyregistry"
-	"net"
-	"net/http"
-	"net/http/httptest"
-	"net/url"
-	"os"
-	"path/filepath"
-	"reflect"
-	"regexp"
-	goruntime "runtime"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"testing"
-	"time"
+
+	configv1 "github.com/openshift/api/config/v1"
+	oauthv1 "github.com/openshift/api/oauth/v1"
+	osinv1 "github.com/openshift/api/osin/v1"
+	userapi "github.com/openshift/api/user/v1"
+	fakeoauthclient "github.com/openshift/client-go/oauth/clientset/versioned/fake"
+	fakeuserclient "github.com/openshift/client-go/user/clientset/versioned/fake"
+	userinformer "github.com/openshift/client-go/user/informers/externalversions"
+	bootstrap "github.com/openshift/library-go/pkg/authentication/bootstrapauthenticator"
+	"github.com/openshift/library-go/pkg/config/helpers"
+	usercache "github.com/openshift/library-go/pkg/oauth/usercache"
+
+	metrics "github.com/openshift/oauth-server/pkg/prometheus"
+	"github.com/openshift/oauth-server/pkg/server/headers"
+	"github.com/openshift/oauth-server/pkg/server/session"
+	"github.com/openshift/oauth-server/pkg/userregistry/identitymapper"
 )
 
 const reloadTestClientName = "my_client"
@@ -186,6 +191,12 @@ func newReloadTestServerConfig(t *testing.T, initial *osinv1.OsinServerConfig) *
 		UserIdentityMappingClient: userClientset.UserV1().UserIdentityMappings(),
 		GroupInformer:             groupInformer,
 	}
+	deps.ServiceAccountClientGetters = NewServiceAccountClientGetters(
+		kubeClientset.CoreV1(),
+		kubeClientset.CoreV1().Events(""),
+		nil, // the route client is only read when resolving route references, which these tests never do
+		deps.OAuthClientClient,
+	)
 	return &OAuthServerConfig{
 		ExtraOAuthConfig: ExtraOAuthConfig{
 			Process:     deps,
@@ -640,6 +651,195 @@ func TestConfigReloaderAppliesSessionSecretsRotationWithEqualConfig(t *testing.T
 	}
 }
 
+// TestConfigReloaderSkipBaselineIsServingStoreKeys verifies that the skip
+// comparison uses the key material the serving store was built from, not a
+// fresh read taken at another time: a rotation that happened and was
+// reverted between the store construction and the reloader creation must
+// not turn an unchanged configuration into a reload.
+func TestConfigReloaderSkipBaselineIsServingStoreKeys(t *testing.T) {
+	deps := &OAuthProcessDependencies{BootstrapUserDataGetter: disabledBootstrapUser{}}
+	secretsFile := filepath.Join(t.TempDir(), "session-secrets.yaml")
+	writeSessionSecretsFile(t, secretsFile, strings.Repeat("a", 32), strings.Repeat("b", 32))
+
+	initial := newReloadTestConfig(denyAllProvider("first"))
+	initial.OAuthConfig.SessionConfig.SessionSecretsFile = secretsFile
+	decoded, err := DecodeOsinServerConfig(serializeReloadTestConfig(t, initial))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the serving store is built through the real constructor, which
+	// resolves the key material the store consumes
+	extra, err := newExtraOAuthConfig(deps, decoded.OAuthConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConfig := &OAuthServerConfig{ExtraOAuthConfig: *extra}
+
+	// rotate after the store was built, and revert before the reloader
+	// reads anything: only a baseline captured with the construction can
+	// prove the file unchanged
+	writeSessionSecretsFile(t, secretsFile, strings.Repeat("c", 32), strings.Repeat("d", 32))
+	path := filepath.Join(t.TempDir(), "oauth-config.yaml")
+	writeReloadTestConfig(t, path, initial)
+	reloader := NewConfigReloader(path, deps, serverConfig, decoded)
+	writeSessionSecretsFile(t, secretsFile, strings.Repeat("a", 32), strings.Repeat("b", 32))
+
+	appliedBefore := reloadCounterValue(t, metrics.ConfigReloadApplied)
+	reloadCounterDelta(t, metrics.ConfigReloadSkipped, func() {
+		if err := reloader.reload(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if got := reloadCounterValue(t, metrics.ConfigReloadApplied); got != appliedBefore {
+		t.Fatalf("an unchanged secrets file must skip, got %d applied outcomes", got-appliedBefore)
+	}
+}
+
+// TestConfigReloaderRunAppliesSecretsFileRotation verifies that a
+// rotation of the session secrets file alone reaches reload through Run:
+// the watcher observes the secrets file of the serving generation, so the
+// rotation applies without an event on the config file.
+func TestConfigReloaderRunAppliesSecretsFileRotation(t *testing.T) {
+	secretsFile := filepath.Join(t.TempDir(), "session-secrets.yaml")
+	writeSessionSecretsFile(t, secretsFile, strings.Repeat("a", 32), strings.Repeat("b", 32))
+
+	initial := newReloadTestConfig(denyAllProvider("first"))
+	initial.OAuthConfig.SessionConfig.SessionSecretsFile = secretsFile
+
+	// the serving generation must come from the real construction path, so
+	// the store keys and the skip baseline are the key material of the file
+	serverConfig := newReloadTestServerConfig(t, initial)
+	decoded, err := DecodeOsinServerConfig(serializeReloadTestConfig(t, initial))
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra, err := newExtraOAuthConfig(serverConfig.ExtraOAuthConfig.Process, decoded.OAuthConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConfig.ExtraOAuthConfig = *extra
+	mux, err := serverConfig.WithOAuth(http.NotFoundHandler())
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConfig.startingHandler = http.NotFoundHandler()
+	serverConfig.oauthHandler = newSwappableHandler(&generation{
+		handler:          mux,
+		preservedHeaders: headers.List(&initial.OAuthConfig),
+	})
+	serverConfig.idpClientCA = newIDPClientCABundle(nil)
+	serverConfig.idpClientCA.set(serverConfig.idpClientCAContent)
+
+	path := filepath.Join(t.TempDir(), "oauth-config.yaml")
+	writeReloadTestConfig(t, path, initial)
+	reloader := NewConfigReloader(path, serverConfig.ExtraOAuthConfig.Process, serverConfig, decoded)
+
+	ctx := t.Context()
+	// readiness, observable through the outcome metric: the first skip is
+	// the initial reload of the equal config, the second proves the secrets
+	// file is under watch and its events reach reload. The counter belongs
+	// to the process-wide registry, so the baseline must be read before the
+	// watcher starts: the initial skip would otherwise land in it.
+	skippedBase := reloadCounterValue(t, metrics.ConfigReloadSkipped)
+	go reloader.Run(ctx)
+
+	deadline := time.Now().Add(10 * time.Second)
+	waitSkippedOutcomes(t, skippedBase, 1, deadline)
+	// the registration signal of this watcher: a same-key rewrite before
+	// it produces no event and the registration recheck sees unchanged keys
+	for reloader.currentWatchedSecretsPath() != secretsFile {
+		if time.Now().After(deadline) {
+			t.Fatal("the session secrets file was never registered for watching")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	writeSessionSecretsFile(t, secretsFile, strings.Repeat("a", 32), strings.Repeat("b", 32))
+	waitSkippedOutcomes(t, skippedBase, 2, deadline)
+
+	appliedBefore := reloadCounterValue(t, metrics.ConfigReloadApplied)
+	writeSessionSecretsFile(t, secretsFile, strings.Repeat("c", 32), strings.Repeat("d", 32))
+
+	for reloadCounterValue(t, metrics.ConfigReloadApplied) == appliedBefore {
+		if time.Now().After(deadline) {
+			t.Fatal("a rotation of the session secrets file alone must apply without an event on the config file")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestConfigReloaderMatchesSecretsEventsOnNormalizedPath verifies that
+// secrets events are matched and re-armed against the path fsnotify
+// reports, the cleaned one: a configured path with redundant segments
+// must not lose the rotation events of an atomic replacement, and the
+// watch must survive the replacement for a second rotation.
+func TestConfigReloaderMatchesSecretsEventsOnNormalizedPath(t *testing.T) {
+	dir := t.TempDir()
+	// the redundant ./ segment is the case fsnotify normalizes away
+	secretsFile := dir + "/./session-secrets.yaml"
+	writeSessionSecretsFile(t, secretsFile, strings.Repeat("a", 32), strings.Repeat("b", 32))
+
+	initial := newReloadTestConfig(denyAllProvider("first"))
+	initial.OAuthConfig.SessionConfig.SessionSecretsFile = secretsFile
+	serverConfig := newReloadTestServerConfig(t, initial)
+	decoded, err := DecodeOsinServerConfig(serializeReloadTestConfig(t, initial))
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra, err := newExtraOAuthConfig(serverConfig.ExtraOAuthConfig.Process, decoded.OAuthConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConfig.ExtraOAuthConfig = *extra
+	mux, err := serverConfig.WithOAuth(http.NotFoundHandler())
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConfig.startingHandler = http.NotFoundHandler()
+	serverConfig.oauthHandler = newSwappableHandler(&generation{
+		handler:          mux,
+		preservedHeaders: headers.List(&initial.OAuthConfig),
+	})
+	serverConfig.idpClientCA = newIDPClientCABundle(nil)
+	serverConfig.idpClientCA.set(serverConfig.idpClientCAContent)
+	path := filepath.Join(t.TempDir(), "oauth-config.yaml")
+	writeReloadTestConfig(t, path, initial)
+	reloader := NewConfigReloader(path, serverConfig.ExtraOAuthConfig.Process, serverConfig, decoded)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go reloader.Run(ctx)
+
+	// the registration signal carries the normalized path
+	deadline := time.Now().Add(10 * time.Second)
+	for reloader.currentWatchedSecretsPath() != filepath.Clean(secretsFile) {
+		if time.Now().After(deadline) {
+			t.Fatal("the session secrets file was never registered for watching")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// two atomic replacements in a row: the first proves the event of a
+	// normalized name is recognized as a secrets event and the watch is
+	// re-armed, the second proves the re-arm actually happened
+	for i, keys := range [][2]string{
+		{strings.Repeat("c", 32), strings.Repeat("d", 32)},
+		{strings.Repeat("e", 32), strings.Repeat("f", 32)},
+	} {
+		appliedBefore := reloadCounterValue(t, metrics.ConfigReloadApplied)
+		tmp := filepath.Join(dir, "rotation.tmp")
+		writeSessionSecretsFile(t, tmp, keys[0], keys[1])
+		if err := os.Rename(tmp, secretsFile); err != nil {
+			t.Fatal(err)
+		}
+		for reloadCounterValue(t, metrics.ConfigReloadApplied) == appliedBefore {
+			if time.Now().After(deadline) {
+				t.Fatalf("atomic secrets replacement %d must apply through the re-armed watch", i+1)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
 // TestConfigureTransportValidatesProxyCABeforeConstructing verifies that
 // a missing or invalid proxy CA file fails construction before the vendor
 // controller is created: the vendor constructor starts its workqueue
@@ -691,6 +891,35 @@ func waitForGoroutineCount(t *testing.T, atMost int) {
 	}
 }
 
+// TestConfigReloaderRejectedCandidateStopsProxyCAWatcher verifies that a
+// candidate rejected after construction stops the proxy CA watcher it
+// created: the vendor controller shuts its workqueue down only from Run,
+// so a rejection that never runs the hook must discard it against a
+// cancelled context instead of leaking the goroutine.
+func TestConfigReloaderRejectedCandidateStopsProxyCAWatcher(t *testing.T) {
+	initial := newReloadTestConfig(denyAllProvider("first"))
+	serverConfig := newReloadTestServer(t, initial)
+	reloader, _ := newReloadTestReloader(t, serverConfig, initial)
+
+	proxyCAPEM, _, _ := generateCA(t)
+	caFile := filepath.Join(t.TempDir(), "proxy-ca.pem")
+	writeFile(t, caFile, proxyCAPEM)
+	// a valid proxy CA passes construction, an unknown grant method fails
+	// handler construction: the rejection happens after the watcher exists
+	rejected := newReloadTestConfig(denyAllProvider("first"), denyAllProvider("second"))
+	rejected.OAuthConfig.GrantConfig.Method = "invalid"
+	rejected.OAuthConfig.ProxyTrustedCA = caFile
+	writeReloadTestConfig(t, reloader.configPath, rejected)
+
+	before := goruntime.NumGoroutine()
+	if err := reloader.reload(); err != nil {
+		t.Fatal(err)
+	}
+	waitForGoroutineCount(t, before)
+
+	assertSingleProviderGeneration(t, serverConfig.oauthHandler)
+}
+
 // blockingBootstrapUser blocks its IsEnabled call until unblocked, the
 // stall the vendored context.TODO request can produce.
 type blockingBootstrapUser struct {
@@ -736,6 +965,177 @@ func TestBootstrapUserEnabledBoundsStalledCheck(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("a stalled bootstrap user check must not block the candidate forever")
+	}
+}
+
+// watchCycle owns one watchConfigFile run so the test can stop and join
+// it exactly once. Wait loops poll the run without consuming its result,
+// and join keeps the same result for the cleanup call, so an error return
+// is never discarded and a failed assertion never leaks the watcher.
+type watchCycle struct {
+	stop     chan struct{}
+	result   chan error
+	exitedCh chan struct{}
+	joinOnce sync.Once
+	err      error
+}
+
+// startWatchCycle runs run in its own goroutine. Every call gets a fresh
+// stop channel, so watch cycles stay independent.
+func startWatchCycle(run func(stopCh <-chan struct{}) error) *watchCycle {
+	w := &watchCycle{
+		stop:     make(chan struct{}),
+		result:   make(chan error, 1),
+		exitedCh: make(chan struct{}),
+	}
+	go func() {
+		w.result <- run(w.stop)
+		close(w.exitedCh)
+	}()
+	return w
+}
+
+// exited reports a run that returned before the test stopped it. It
+// consumes nothing, join still owns the result.
+func (w *watchCycle) exited() bool {
+	select {
+	case <-w.exitedCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// failure explains an unexpected exit, or returns nil while the run is
+// alive. An error return of the run passes through as is, an unsolicited
+// exit without one gets a placeholder error.
+func (w *watchCycle) failure(what string) error {
+	if !w.exited() {
+		return nil
+	}
+	if err := w.join(); err != nil {
+		return err
+	}
+	return fmt.Errorf("%s exited before the test stopped it", what)
+}
+
+// join stops the run and returns its result. It is idempotent, so the
+// cleanup can stop and join a run the test already stopped, or a run whose
+// result a wait loop already consumed through failure.
+func (w *watchCycle) join() error {
+	w.joinOnce.Do(func() {
+		close(w.stop)
+		w.err = <-w.result
+	})
+	return w.err
+}
+
+// TestConfigReloaderRewatchesSecretsFileAfterWatchRestart verifies that a
+// restart of the file watch re-arms the session secrets watch too: the
+// tracked path must describe the current watcher, not the previous one.
+func TestConfigReloaderRewatchesSecretsFileAfterWatchRestart(t *testing.T) {
+	secretsFile := filepath.Join(t.TempDir(), "session-secrets.yaml")
+	writeSessionSecretsFile(t, secretsFile, strings.Repeat("a", 32), strings.Repeat("b", 32))
+
+	initial := newReloadTestConfig(denyAllProvider("first"))
+	initial.OAuthConfig.SessionConfig.SessionSecretsFile = secretsFile
+
+	serverConfig := newReloadTestServerConfig(t, initial)
+	decoded, err := DecodeOsinServerConfig(serializeReloadTestConfig(t, initial))
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra, err := newExtraOAuthConfig(serverConfig.ExtraOAuthConfig.Process, decoded.OAuthConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConfig.ExtraOAuthConfig = *extra
+	mux, err := serverConfig.WithOAuth(http.NotFoundHandler())
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConfig.startingHandler = http.NotFoundHandler()
+	serverConfig.oauthHandler = newSwappableHandler(&generation{
+		handler:          mux,
+		preservedHeaders: headers.List(&initial.OAuthConfig),
+	})
+	serverConfig.idpClientCA = newIDPClientCABundle(nil)
+	serverConfig.idpClientCA.set(serverConfig.idpClientCAContent)
+
+	path := filepath.Join(t.TempDir(), "oauth-config.yaml")
+	writeReloadTestConfig(t, path, initial)
+	reloader := NewConfigReloader(path, serverConfig.ExtraOAuthConfig.Process, serverConfig, decoded)
+
+	// first watch cycle: stop it cleanly, as a retry of the Run loop would.
+	// The counter belongs to the process-wide registry, so the baseline
+	// must be read before the watcher starts: the initial skip would
+	// otherwise land in it
+	skippedBase := reloadCounterValue(t, metrics.ConfigReloadSkipped)
+	first := startWatchCycle(reloader.watchConfigFile)
+	// a failed readiness assertion must not leak the watcher: the cleanup
+	// stops and joins the run even then
+	t.Cleanup(func() {
+		if err := first.join(); err != nil {
+			t.Errorf("the first watch cycle failed: %v", err)
+		}
+	})
+	deadline := time.Now().Add(10 * time.Second)
+	for reloadCounterValue(t, metrics.ConfigReloadSkipped) < skippedBase+1 {
+		if err := first.failure("the first watch cycle"); err != nil {
+			t.Fatal(err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the first watch cycle never reloaded")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := first.join(); err != nil {
+		t.Fatalf("the first watch cycle failed on its way out: %v", err)
+	}
+
+	// second watch cycle on a fresh watcher: its exit reports itself through
+	// the wait loops, not as a rotation timeout
+	second := startWatchCycle(reloader.watchConfigFile)
+	t.Cleanup(func() {
+		if err := second.join(); err != nil {
+			t.Errorf("the second watch cycle failed: %v", err)
+		}
+	})
+	for reloadCounterValue(t, metrics.ConfigReloadSkipped) < skippedBase+2 {
+		if err := second.failure("the second watch cycle"); err != nil {
+			t.Fatal(err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the second watch cycle never reloaded")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// the second cycle reloads before it registers the secrets watch: a
+	// rotation in that gap produces no event, so the write waits for this
+	// watcher's registration, not the previous one's
+	for reloader.currentWatchedSecretsPath() != secretsFile {
+		if err := second.failure("the second watch cycle"); err != nil {
+			t.Fatal(err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the second watch cycle never registered the secrets file")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	appliedBefore := reloadCounterValue(t, metrics.ConfigReloadApplied)
+	writeSessionSecretsFile(t, secretsFile, strings.Repeat("c", 32), strings.Repeat("d", 32))
+	for reloadCounterValue(t, metrics.ConfigReloadApplied) == appliedBefore {
+		if err := second.failure("the second watch cycle"); err != nil {
+			t.Fatal(err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("after a watch restart the secrets file must still be watched")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := second.join(); err != nil {
+		t.Fatalf("the second watch cycle failed on its way out: %v", err)
 	}
 }
 
@@ -1038,6 +1438,92 @@ func TestHandleWatchEventPropagatesReloadError(t *testing.T) {
 	}
 }
 
+// TestConfigReloaderSkipsEqualConfigAfterConstruction verifies that an
+// identical re-read skips the reload when the initial configuration went
+// through the real construction path, which fills in Provider.Object.
+func TestConfigReloaderSkipsEqualConfigAfterConstruction(t *testing.T) {
+	initial := newReloadTestConfig(denyAllProvider("first"))
+	serverConfig := newReloadTestServerConfig(t, initial)
+	decoded, err := DecodeOsinServerConfig(serializeReloadTestConfig(t, initial))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the startup path: construction fills in the provider objects on the
+	// same decoded instance the reloader keeps, as the command wiring does
+	extra, err := newExtraOAuthConfig(serverConfig.ExtraOAuthConfig.Process, decoded.OAuthConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConfig.ExtraOAuthConfig = *extra
+	mux, err := serverConfig.WithOAuth(http.NotFoundHandler())
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConfig.startingHandler = http.NotFoundHandler()
+	serverConfig.oauthHandler = newSwappableHandler(&generation{
+		handler:          mux,
+		preservedHeaders: headers.List(&initial.OAuthConfig),
+	})
+	serverConfig.idpClientCA = newIDPClientCABundle(nil)
+	serverConfig.idpClientCA.set(serverConfig.idpClientCAContent)
+
+	reloaderPath := filepath.Join(t.TempDir(), "oauth-config.yaml")
+	writeReloadTestConfig(t, reloaderPath, initial)
+	reloader := NewConfigReloader(reloaderPath, serverConfig.ExtraOAuthConfig.Process, serverConfig, decoded)
+
+	// a sentinel handler proves the absence of a swap: an equal
+	// configuration must leave it serving
+	sentinel := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+	})
+	serverConfig.oauthHandler.publish(&generation{
+		handler:          sentinel,
+		preservedHeaders: headers.List(&initial.OAuthConfig),
+	})
+
+	if err := reloader.reload(); err != nil {
+		t.Fatal(err)
+	}
+	rec := serveAuthorize(t, serverConfig.oauthHandler)
+	if rec.Code != http.StatusTeapot {
+		t.Fatalf("an identical re-read after construction must not swap the handler, got %d", rec.Code)
+	}
+}
+
+// TestConfigReloaderSkipsEqualConfigAfterUpdate verifies that an identical
+// re-read skips the reload after a valid update was applied, so the serving
+// baseline stays comparable with a fresh decode.
+func TestConfigReloaderSkipsEqualConfigAfterUpdate(t *testing.T) {
+	initial := newReloadTestConfig(denyAllProvider("first"))
+	serverConfig := newReloadTestServer(t, initial)
+	reloader, _ := newReloadTestReloader(t, serverConfig, initial)
+
+	// a first, real update: a second provider
+	updated := newReloadTestConfig(denyAllProvider("first"), denyAllProvider("second"))
+	writeReloadTestConfig(t, reloader.configPath, updated)
+	if err := reloader.reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	// a sentinel handler proves the absence of a swap: re-reading the same
+	// file must leave it serving
+	sentinel := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+	})
+	serverConfig.oauthHandler.publish(&generation{
+		handler:          sentinel,
+		preservedHeaders: headers.List(&updated.OAuthConfig),
+	})
+
+	if err := reloader.reload(); err != nil {
+		t.Fatal(err)
+	}
+	rec := serveAuthorize(t, serverConfig.oauthHandler)
+	if rec.Code != http.StatusTeapot {
+		t.Fatalf("an identical re-read after an update must not swap the handler, got %d", rec.Code)
+	}
+}
+
 func TestConfigReloaderRefusesChangeOutsideOAuthConfig(t *testing.T) {
 	initial := newReloadTestConfig(denyAllProvider("first"))
 	serverConfig := newReloadTestServer(t, initial)
@@ -1106,6 +1592,20 @@ func TestConfigReloaderDigest(t *testing.T) {
 	}
 	if oauthConfigDigest(first) == oauthConfigDigest(second) {
 		t.Fatal("different configurations must produce different digests")
+	}
+}
+
+// reloadCounterValue counts the process-wide registry, so readiness
+// waits measure deltas from the base the run started with, never
+// absolute values.
+func waitSkippedOutcomes(t *testing.T, base, delta int, deadline time.Time) {
+	t.Helper()
+	target := base + delta
+	for reloadCounterValue(t, metrics.ConfigReloadSkipped) < target {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected at least %d skipped outcomes, got %d", target, reloadCounterValue(t, metrics.ConfigReloadSkipped))
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -1951,10 +2451,86 @@ func TestSessionSecretsSkipUnusableFallbackPair(t *testing.T) {
 // rotation produced no fsnotify event, so nothing else would carry it.
 func TestSyncSessionSecretsWatchAppliesRotationInRegistrationGap(t *testing.T) {
 	secretsFile := filepath.Join(t.TempDir(), "session-secrets.yaml")
-	writeSessionSecretsFile(t, secretsFile, strings.Repeat("a", 32), strings.Repeat("b", 32))
+	oldAuth, oldEnc := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	newAuth, newEnc := strings.Repeat("c", 32), strings.Repeat("d", 32)
+	writeSessionSecretsFile(t, secretsFile, oldAuth, oldEnc)
+	htpasswdFile := filepath.Join(t.TempDir(), "users.htpasswd")
+	writeFile(t, htpasswdFile, []byte("user1:$apr1$6TMtuxUJ$0M76TkGjp0qVg/e7rfk22.\n"))
+
+	initial := newReloadTestConfig(htpasswdProvider("htpasswd", htpasswdFile))
+	initial.OAuthConfig.SessionConfig.SessionName = "ssn"
+	initial.OAuthConfig.SessionConfig.SessionMaxAgeSeconds = 3600
+	initial.OAuthConfig.SessionConfig.SessionSecretsFile = secretsFile
+	serverConfig := newReloadTestServerWithFileSessions(t, initial)
+	decoded, err := DecodeOsinServerConfig(serializeReloadTestConfig(t, initial))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloader := NewConfigReloader(filepath.Join(t.TempDir(), "oauth-config.yaml"), serverConfig.ExtraOAuthConfig.Process, serverConfig, decoded)
+	writeReloadTestConfig(t, reloader.configPath, initial)
+	cookie := loginForSessionCookie(t, serverConfig.oauthHandler)
+
+	// the read inside reload consumes the original material
+	if err := reloader.reload(); err != nil {
+		t.Fatal(err)
+	}
+	// the rotation lands in the registration gap: after the read, before
+	// any watch exists that could report it. The old key stays as a
+	// fallback, so the serving store change is observable on the cookie.
+	writeSessionSecretsPairs(t, secretsFile, [2]string{newAuth, newEnc}, [2]string{oldAuth, oldEnc})
+
+	w, err := fsnotify.NewWatcher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := w.Close(); err != nil {
+			t.Logf("closing the test watcher failed: %v", err)
+		}
+	}()
+	if err := reloader.syncSessionSecretsWatch(w); err != nil {
+		t.Fatal(err)
+	}
+
+	if !authorizeWithSessionCookie(t, serverConfig.oauthHandler, cookie) {
+		t.Fatal("a rotation inside the registration gap must reach the serving generation the cookie authenticates through")
+	}
+}
+
+// flakyBootstrapUser fails its IsEnabled call while failing is set, the
+// state of a Kubernetes API that answers errors before it recovers.
+type flakyBootstrapUser struct {
+	failing atomic.Bool
+}
+
+var _ bootstrap.BootstrapUserDataGetter = &flakyBootstrapUser{}
+
+func (f *flakyBootstrapUser) IsEnabled() (bool, error) {
+	if f.failing.Load() {
+		return false, errors.New("the server is currently unable to handle the request")
+	}
+	return false, nil
+}
+
+func (f *flakyBootstrapUser) Get() (*bootstrap.BootstrapUserData, bool, error) {
+	return nil, false, nil
+}
+
+// TestConfigReloaderRetriesRejectedSecretsFileRepair verifies that a
+// rejected candidate whose session secrets file exists but does not
+// validate stays pending on that file: repairing the file alone applies
+// the candidate, without a new event on the config file. A missing file
+// already reaches the retry loop through fs.ErrNotExist, an unreadable
+// one does not.
+func TestConfigReloaderRetriesRejectedSecretsFileRepair(t *testing.T) {
+	secretsFileA := filepath.Join(t.TempDir(), "session-secrets-a.yaml")
+	writeSessionSecretsFile(t, secretsFileA, strings.Repeat("a", 32), strings.Repeat("b", 32))
+	// the incomplete YAML of a file written mid-rotation
+	secretsFileB := filepath.Join(t.TempDir(), "session-secrets-b.yaml")
+	writeFile(t, secretsFileB, []byte("secrets: ["))
 
 	initial := newReloadTestConfig(denyAllProvider("first"))
-	initial.OAuthConfig.SessionConfig.SessionSecretsFile = secretsFile
+	initial.OAuthConfig.SessionConfig.SessionSecretsFile = secretsFileA
 	serverConfig := newReloadTestServerConfig(t, initial)
 	decoded, err := DecodeOsinServerConfig(serializeReloadTestConfig(t, initial))
 	if err != nil {
@@ -1980,49 +2556,69 @@ func TestSyncSessionSecretsWatchAppliesRotationInRegistrationGap(t *testing.T) {
 	writeReloadTestConfig(t, path, initial)
 	reloader := NewConfigReloader(path, serverConfig.ExtraOAuthConfig.Process, serverConfig, decoded)
 
-	// the read inside reload consumes the original material
-	if err := reloader.reload(); err != nil {
-		t.Fatal(err)
-	}
-	// the rotation lands in the registration gap: after the read, before
-	// any watch exists that could report it
-	writeSessionSecretsFile(t, secretsFile, strings.Repeat("c", 32), strings.Repeat("d", 32))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go reloader.Run(ctx)
 
-	w, err := fsnotify.NewWatcher()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := w.Close(); err != nil {
-			t.Logf("closing the test watcher failed: %v", err)
+	// readiness: the serving secrets file is under watch
+	deadline := time.Now().Add(10 * time.Second)
+	for reloader.currentWatchedSecretsPath() != filepath.Clean(secretsFileA) {
+		if time.Now().After(deadline) {
+			t.Fatal("the serving session secrets file was never registered for watching")
 		}
-	}()
-	if err := reloader.syncSessionSecretsWatch(w); err != nil {
-		t.Fatal(err)
+		time.Sleep(10 * time.Millisecond)
 	}
 
-	if reflect.DeepEqual(extra.resolvedSessionSecrets, reloader.currentSessionSecrets) {
-		t.Fatal("a rotation inside the registration gap must reach the reload path without an fsnotify event")
+	// the candidate points the generation at a file that exists but does
+	// not validate: construction rejects it, the serving generation keeps
+	// deciding on the material of A. The baselines must be read before the
+	// write: the watcher can record the rejection before a later read.
+	updated := newReloadTestConfig(denyAllProvider("first"), denyAllProvider("second"))
+	updated.OAuthConfig.SessionConfig.SessionSecretsFile = secretsFileB
+	rejectedBefore := reloadCounterValue(t, metrics.ConfigReloadRejected)
+	appliedBefore := reloadCounterValue(t, metrics.ConfigReloadApplied)
+	writeReloadTestConfig(t, reloader.configPath, updated)
+	for reloadCounterValue(t, metrics.ConfigReloadRejected) == rejectedBefore {
+		if time.Now().After(deadline) {
+			t.Fatal("the candidate with an unusable secrets file was never rejected")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-}
-
-// flakyBootstrapUser fails its IsEnabled call while failing is set, the
-// state of a Kubernetes API that answers errors before it recovers.
-type flakyBootstrapUser struct {
-	failing atomic.Bool
-}
-
-var _ bootstrap.BootstrapUserDataGetter = &flakyBootstrapUser{}
-
-func (f *flakyBootstrapUser) IsEnabled() (bool, error) {
-	if f.failing.Load() {
-		return false, errors.New("the server is currently unable to handle the request")
+	if got := reloadCounterValue(t, metrics.ConfigReloadApplied); got != appliedBefore {
+		t.Fatalf("a rejected candidate must not be applied, got %d applied outcomes", got-appliedBefore)
 	}
-	return false, nil
-}
+	if got := reloader.currentWatchedSecretsPath(); got != filepath.Clean(secretsFileA) {
+		t.Fatalf("the serving watch must stay on the serving file, got %q", got)
+	}
+	// the candidate's file is actually registered, not only recorded: the
+	// repair then lands in no blind window, a watched event or the
+	// registration recheck carries it
+	for reloader.currentRegisteredPendingPath() != filepath.Clean(secretsFileB) {
+		if time.Now().After(deadline) {
+			t.Fatal("the rejected candidate's secrets file was never registered for watching")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
-func (f *flakyBootstrapUser) Get() (*bootstrap.BootstrapUserData, bool, error) {
-	return nil, false, nil
+	// the repair of B alone, no new event on the config file, applies the
+	// pending candidate
+	writeSessionSecretsFile(t, secretsFileB, strings.Repeat("c", 32), strings.Repeat("d", 32))
+	for reloadCounterValue(t, metrics.ConfigReloadApplied) == appliedBefore {
+		if time.Now().After(deadline) {
+			t.Fatal("repairing the pending candidate's secrets file must apply the candidate")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := reloader.currentWatchedSecretsPath(); got != filepath.Clean(secretsFileB) {
+		t.Fatalf("after the repair the serving watch must sit on the applied file, got %q", got)
+	}
+	if got := reloader.currentPendingSecretsPath(); got != "" {
+		t.Fatalf("an applied candidate leaves nothing pending, got %q", got)
+	}
+	rec := serveAuthorize(t, serverConfig.oauthHandler)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "second") {
+		t.Fatalf("expected the selection page naming the second provider after the repair, got %d %s", rec.Code, rec.Body.String())
+	}
 }
 
 // newPendingSecretsReloader builds a server that serves the valid

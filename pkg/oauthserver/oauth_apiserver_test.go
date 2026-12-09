@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	oauthapi "github.com/openshift/api/oauth/v1"
 	osinv1 "github.com/openshift/api/osin/v1"
 	"github.com/openshift/library-go/pkg/config/helpers"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -163,6 +164,48 @@ func TestProxyCAIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: timed out waiting for proxy CA reload", tr.name)
 		}
+	}
+}
+
+// TestServiceAccountClientGetterReusedPerGrantMethod verifies that the
+// process-lifetime getters are reused across constructions: the same
+// method returns the same instance, bounding the vendored broadcasters to
+// one per method.
+func TestServiceAccountClientGetterReusedPerGrantMethod(t *testing.T) {
+	deps := &OAuthProcessDependencies{
+		ServiceAccountClientGetters: NewServiceAccountClientGetters(nil, nil, nil, nil),
+	}
+
+	first, err := deps.ServiceAccountClientGetter(oauthapi.GrantHandlerAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := deps.ServiceAccountClientGetter(oauthapi.GrantHandlerAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != second {
+		t.Fatal("the same grant method must reuse the process-lifetime getter")
+	}
+
+	other, err := deps.ServiceAccountClientGetter(oauthapi.GrantHandlerDeny)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other == first {
+		t.Fatal("a different grant method must use its own getter")
+	}
+}
+
+// TestServiceAccountClientGetterRejectsUnknownMethod verifies that a grant
+// method outside the known set fails construction instead of reaching the
+// getter.
+func TestServiceAccountClientGetterRejectsUnknownMethod(t *testing.T) {
+	deps := &OAuthProcessDependencies{
+		ServiceAccountClientGetters: NewServiceAccountClientGetters(nil, nil, nil, nil),
+	}
+	if _, err := deps.ServiceAccountClientGetter(oauthapi.GrantHandlerType("bogus")); err == nil {
+		t.Fatal("an unknown grant method must fail construction")
 	}
 }
 

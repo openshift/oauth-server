@@ -601,10 +601,12 @@ func (r *configReloader) reload() error {
 		r.overlapServedHook()
 	}
 	// the mux and its preserved header list publish as a single generation:
-	// a request in flight keeps the list and the handler it entered with
+	// a request in flight keeps the list and the handler it entered with.
+	// The list comes from the constructed copy, whose provider objects are
+	// filled in; the decoded configuration stays pristine for comparisons.
 	r.serverConfig.oauthHandler.publish(&generation{
 		handler:          mux,
-		preservedHeaders: headers.List(&newConfig.OAuthConfig),
+		preservedHeaders: headers.List(&extra.Options),
 	})
 	// the old handler took its last request at the publish: the old CA
 	// leaves the advertised list now, the controller drops it on its own

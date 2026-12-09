@@ -19,11 +19,13 @@ import (
 	kclientset "k8s.io/client-go/kubernetes"
 	authenticationv1client "k8s.io/client-go/kubernetes/typed/authentication/v1"
 	corev1 "k8s.io/client-go/kubernetes/typed/core/v1"
+	kcoreclient "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/cert"
 	"k8s.io/klog/v2"
 
+	oauthapi "github.com/openshift/api/oauth/v1"
 	osinv1 "github.com/openshift/api/osin/v1"
 	oauthclient "github.com/openshift/client-go/oauth/clientset/versioned/typed/oauth/v1"
 	routeclient "github.com/openshift/client-go/route/clientset/versioned/typed/route/v1"
@@ -33,6 +35,7 @@ import (
 	userinformerv1 "github.com/openshift/client-go/user/informers/externalversions/user/v1"
 	userlisterv1 "github.com/openshift/client-go/user/listers/user/v1"
 	bootstrap "github.com/openshift/library-go/pkg/authentication/bootstrapauthenticator"
+	oauthserviceaccountclient "github.com/openshift/library-go/pkg/oauth/oauthserviceaccountclient"
 	"github.com/openshift/library-go/pkg/oauth/usercache"
 	"github.com/openshift/oauth-server/pkg/config"
 	"github.com/openshift/oauth-server/pkg/server/crypto"
@@ -142,6 +145,7 @@ func NewOAuthProcessDependencies(userClientConfig *rest.Config) (*OAuthProcessDe
 		BootstrapUserDataGetter:        bootstrapUserDataGetter,
 		TokenReviewClient:              kubeClient.AuthenticationV1().TokenReviews(),
 		SessionSecrets:                 newSessionSecrets(),
+		ServiceAccountClientGetters:    NewServiceAccountClientGetters(kubeClient.CoreV1(), eventsClient.Events(""), routeClient, oauthClient.OAuthClients()),
 
 		postStartHooks: map[string]genericapiserver.PostStartHookFunc{
 			"openshift.io-StartUserInformer": func(ctx genericapiserver.PostStartHookContext) error {
@@ -157,6 +161,11 @@ func NewOAuthProcessDependencies(userClientConfig *rest.Config) (*OAuthProcessDe
 // re-entry point of a reload: every error here must reject the new
 // configuration, not the process.
 func newExtraOAuthConfig(deps *OAuthProcessDependencies, oauthConfig osinv1.OAuthConfig) (*ExtraOAuthConfig, error) {
+	// build on a copy of the provider list: the reloader keeps the decoded
+	// configuration for equality checks, and filling in Provider.Object here
+	// must not leak into it and turn the next identical read into a change
+	oauthConfig.IdentityProviders = append([]osinv1.IdentityProvider(nil), oauthConfig.IdentityProviders...)
+
 	// TODO: there is probably some better way to do this
 	decoder := codecs.UniversalDecoder(osinv1.GroupVersion)
 	for i, idp := range oauthConfig.IdentityProviders {
@@ -252,30 +261,6 @@ func buildSessionAuth(secure bool, config *osinv1.SessionConfig, secrets [][]byt
 	return session.NewBootstrapAuthenticator(sessionAuthenticator, getter, sessionStore), nil
 }
 
-// sessionSecretsFor resolves the session key material for a candidate:
-// the content of the configured file, or the process-lifetime random
-// secrets when no file is set. The store is stateless beyond keys and
-// options, so sessions survive a reload exactly when this returns the same
-// material: a rotated file applies immediately and an unrelated change
-// never rotates generated keys.
-func sessionSecretsFor(deps *OAuthProcessDependencies, config *osinv1.SessionConfig) ([][]byte, error) {
-	if config == nil || len(config.SessionSecretsFile) == 0 {
-		return deps.SessionSecrets, nil
-	}
-	return getSessionSecrets(config.SessionSecretsFile)
-}
-
-// newSessionSecrets generates the random signing and encryption secrets
-// used when no session secrets file is configured. They are generated once
-// per process so a configuration change never rotates them by accident.
-func newSessionSecrets() [][]byte {
-	const (
-		sha256KeyLenBits = sha256.BlockSize * 8 // max key size with HMAC SHA256
-		aes256KeyLenBits = 256                  // max key size with AES (AES-256)
-	)
-	return [][]byte{crypto.RandomBits(sha256KeyLenBits), crypto.RandomBits(aes256KeyLenBits)}
-}
-
 // bootstrapRequestTimeout bounds one bootstrap lookup request at the
 // client level, so a request the API never answers still ends. It matches
 // the wait bound of the check: a request that outlives it surfaces as a
@@ -326,6 +311,32 @@ func bootstrapUserEnabled(getter bootstrap.BootstrapUserDataGetter) (bool, error
 	case <-time.After(bootstrapCheckTimeout):
 		return false, fmt.Errorf("%w after %s", errBootstrapCheckTimedOut, bootstrapCheckTimeout)
 	}
+}
+
+// sessionSecretsFor resolves the session key material for a candidate:
+// the content of the configured file, or the process-lifetime random
+// secrets when no file is set. A nil config means sessions are disabled,
+// which resolves to the process secrets so the skip comparison stays
+// consistent on both sides. The store is stateless beyond keys and
+// options, so sessions survive a reload exactly when this returns the same
+// material: a rotated file applies immediately and an unrelated change
+// never rotates generated keys.
+func sessionSecretsFor(deps *OAuthProcessDependencies, config *osinv1.SessionConfig) ([][]byte, error) {
+	if config == nil || len(config.SessionSecretsFile) == 0 {
+		return deps.SessionSecrets, nil
+	}
+	return getSessionSecrets(config.SessionSecretsFile)
+}
+
+// newSessionSecrets generates the random signing and encryption secrets
+// used when no session secrets file is configured. They are generated once
+// per process so a configuration change never rotates them by accident.
+func newSessionSecrets() [][]byte {
+	const (
+		sha256KeyLenBits = sha256.BlockSize * 8 // max key size with HMAC SHA256
+		aes256KeyLenBits = 256                  // max key size with AES (AES-256)
+	)
+	return [][]byte{crypto.RandomBits(sha256KeyLenBits), crypto.RandomBits(aes256KeyLenBits)}
 }
 
 func getSessionSecrets(filename string) ([][]byte, error) {
@@ -430,9 +441,46 @@ type OAuthProcessDependencies struct {
 	// rotates it by accident.
 	SessionSecrets [][]byte
 
+	// serviceAccountClientGetters holds one OAuth client getter per grant
+	// method, the empty unset value included. The vendored constructor
+	// starts an event broadcaster with no shutdown handle, so the getters
+	// are created eagerly, once per process: every generation reuses the one
+	// matching its configured method.
+	ServiceAccountClientGetters map[oauthapi.GrantHandlerType]oauthserviceaccountclient.OAuthClientGetter
+
 	// postStartHooks holds the hooks run when the server starts. The user
 	// informer is one.
 	postStartHooks map[string]genericapiserver.PostStartHookFunc
+}
+
+// NewServiceAccountClientGetters eagerly builds one getter per grant
+// method. The vendored constructor starts an event broadcaster with no
+// shutdown handle, so building them once per process bounds the broadcaster
+// goroutines instead of leaking a set per rebuilt generation.
+func NewServiceAccountClientGetters(
+	coreClient kcoreclient.CoreV1Interface,
+	eventClient corev1.EventInterface,
+	routeClient routeclient.RouteV1Interface,
+	oauthClients oauthclient.OAuthClientInterface,
+) map[oauthapi.GrantHandlerType]oauthserviceaccountclient.OAuthClientGetter {
+	// the empty method is the unset default and keeps its legacy pass-through
+	methods := []oauthapi.GrantHandlerType{"", oauthapi.GrantHandlerAuto, oauthapi.GrantHandlerPrompt, oauthapi.GrantHandlerDeny}
+	getters := map[oauthapi.GrantHandlerType]oauthserviceaccountclient.OAuthClientGetter{}
+	for _, method := range methods {
+		getters[method] = oauthserviceaccountclient.NewServiceAccountOAuthClientGetter(
+			coreClient, coreClient, eventClient, routeClient, oauthClients, method)
+	}
+	return getters
+}
+
+// serviceAccountClientGetter returns the process-lifetime getter for the
+// configured grant method, or an error for a method outside the known set.
+func (d *OAuthProcessDependencies) ServiceAccountClientGetter(method oauthapi.GrantHandlerType) (oauthserviceaccountclient.OAuthClientGetter, error) {
+	getter, ok := d.ServiceAccountClientGetters[method]
+	if !ok {
+		return nil, fmt.Errorf("no service account grant handler found that matches %q", method)
+	}
+	return getter, nil
 }
 
 // ExtraOAuthConfig holds the config-lifetime half of the server state. Every

@@ -33,7 +33,6 @@ import (
 	userlisterv1 "github.com/openshift/client-go/user/listers/user/v1"
 	bootstrap "github.com/openshift/library-go/pkg/authentication/bootstrapauthenticator"
 	"github.com/openshift/library-go/pkg/oauth/oauthdiscovery"
-	"github.com/openshift/library-go/pkg/oauth/oauthserviceaccountclient"
 	"github.com/openshift/library-go/pkg/security/ldapclient"
 	"github.com/openshift/library-go/pkg/security/ldaputil"
 
@@ -89,14 +88,11 @@ func (c *OAuthServerConfig) WithOAuth(handler http.Handler) (http.Handler, error
 	// pass through all other requests
 	mux.Handle("/", handler)
 
-	combinedOAuthClientGetter := oauthserviceaccountclient.NewServiceAccountOAuthClientGetter(
-		c.ExtraOAuthConfig.Process.KubeClient.CoreV1(),
-		c.ExtraOAuthConfig.Process.KubeClient.CoreV1(),
-		c.ExtraOAuthConfig.Process.EventsClient,
-		c.ExtraOAuthConfig.Process.RouteClient,
-		c.ExtraOAuthConfig.Process.OAuthClientClient,
-		oauthapi.GrantHandlerType(c.ExtraOAuthConfig.Options.GrantConfig.ServiceAccountMethod),
-	)
+	combinedOAuthClientGetter, err := c.ExtraOAuthConfig.Process.ServiceAccountClientGetter(
+		oauthapi.GrantHandlerType(c.ExtraOAuthConfig.Options.GrantConfig.ServiceAccountMethod))
+	if err != nil {
+		return nil, err
+	}
 
 	errorPageHandler, err := c.getErrorHandler()
 	if err != nil {
