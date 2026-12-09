@@ -105,6 +105,10 @@ type configReloader struct {
 	// value disables them, a local run has no service account.
 	eventNamespace string
 
+	// podName is the reporting pod, the involved object of outcome events.
+	// In a pod the hostname is the pod name.
+	podName string
+
 	// overlapServedHook fires after the advertised bundle converged on the
 	// old and the new CA set together, right before the publish. Tests pin
 	// the handoff window with it.
@@ -134,6 +138,7 @@ func NewConfigReloader(configPath string, deps *OAuthProcessDependencies, server
 		caWatchers:            &proxyCAWatchers{},
 		initialWatcherHook:    serverConfig.ExtraOAuthConfig.proxyCAWatcherHook,
 		eventNamespace:        podNamespaceFromFile(),
+		podName:               podNameFromHostname(),
 	}
 }
 
@@ -145,6 +150,16 @@ func podNamespaceFromFile() string {
 		return ""
 	}
 	return strings.TrimSpace(string(data))
+}
+
+// podNameFromHostname returns the pod name: in a pod the hostname is the
+// pod name.
+func podNameFromHostname() string {
+	name, err := os.Hostname()
+	if err != nil {
+		return ""
+	}
+	return name
 }
 
 // oauthConfigDigest identifies a configuration generation in logs and
@@ -160,17 +175,34 @@ func oauthConfigDigest(config osinv1.OAuthConfig) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// eventCreationTimeout bounds one event creation, so a slow API call
+// cannot stall the watcher goroutine and delay later reloads. The outcome
+// stays visible through the metric and the log line when the event is
+// dropped on expiry.
+const eventCreationTimeout = 10 * time.Second
+
 // recordEvent makes an operator-actionable reload outcome visible outside
 // the process. A creation failure is logged and dropped: the outcome stays
 // visible through the metric and the log line.
 func (r *configReloader) recordEvent(eventType, reason, message string) {
-	if r.eventNamespace == "" {
+	// outcome events are best-effort: the empty namespace and the missing
+	// client both mean the process has no event sink, and a reload decision
+	// must never depend on one
+	if r.eventNamespace == "" || r.deps.KubeClient == nil {
 		return
 	}
 	now := metav1.Now()
 	event := &corev1.Event{
-		ObjectMeta:     metav1.ObjectMeta{GenerateName: "oauth-server-", Namespace: r.eventNamespace},
-		Source:         corev1.EventSource{Component: "oauth-server"},
+		ObjectMeta: metav1.ObjectMeta{GenerateName: "oauth-server-", Namespace: r.eventNamespace},
+		Source:     corev1.EventSource{Component: "oauth-server"},
+		// Kubernetes rejects a namespaced event whose involved object carries
+		// no complete reference: point it at the reporting pod
+		InvolvedObject: corev1.ObjectReference{
+			Kind:       "Pod",
+			APIVersion: "v1",
+			Namespace:  r.eventNamespace,
+			Name:       r.podName,
+		},
 		Type:           eventType,
 		Reason:         reason,
 		Message:        message,
@@ -178,7 +210,14 @@ func (r *configReloader) recordEvent(eventType, reason, message string) {
 		LastTimestamp:  now,
 		Count:          1,
 	}
-	if _, err := r.deps.KubeClient.CoreV1().Events(r.eventNamespace).Create(context.TODO(), event, metav1.CreateOptions{}); err != nil {
+	// runCtx is nil only outside Run, in tests
+	ctx := r.runCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, eventCreationTimeout)
+	defer cancel()
+	if _, err := r.deps.KubeClient.CoreV1().Events(r.eventNamespace).Create(ctx, event, metav1.CreateOptions{}); err != nil {
 		klog.ErrorS(err, "failed to create oauthConfig reload event", "reason", reason)
 	}
 }

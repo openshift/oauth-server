@@ -32,7 +32,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apiserver/pkg/server/dynamiccertificates"
+	kclientset "k8s.io/client-go/kubernetes"
 	fakekube "k8s.io/client-go/kubernetes/fake"
+	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	rest "k8s.io/client-go/rest"
 	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
@@ -1524,6 +1526,98 @@ func TestConfigReloaderSkipsEqualConfigAfterUpdate(t *testing.T) {
 	}
 }
 
+// TestRecordEventReferencesReportingPod verifies that outcome events carry
+// a complete involved-object reference: Kubernetes rejects a namespaced
+// event whose reference is empty or in another namespace.
+func TestRecordEventReferencesReportingPod(t *testing.T) {
+	initial := newReloadTestConfig(denyAllProvider("first"))
+	serverConfig := newReloadTestServer(t, initial)
+	reloader, _ := newReloadTestReloader(t, serverConfig, initial)
+	reloader.eventNamespace = "test"
+	reloader.podName = "oauth-server-5"
+
+	reloader.recordEvent(corev1.EventTypeNormal, "OAuthConfigReloaded", "test message")
+
+	events := reloadTestEvents(t, serverConfig)
+	if len(events) != 1 {
+		t.Fatalf("expected one event, got %d", len(events))
+	}
+	ref := events[0].InvolvedObject
+	if ref.Kind != "Pod" || ref.APIVersion != "v1" {
+		t.Fatalf("event must reference the reporting pod, got kind %s %s", ref.APIVersion, ref.Kind)
+	}
+	if ref.Namespace != events[0].Namespace || ref.Name == "" {
+		t.Fatalf("event reference must be complete and in the event namespace, got namespace %q name %q", ref.Namespace, ref.Name)
+	}
+}
+
+// ctxCapturingEvents records the context one event creation received,
+// and the cancellation state it saw while running: after recordEvent
+// returns, the deferred cancel of the derived timeout has already run,
+// which would mask a context no server shutdown can cancel.
+type ctxCapturingEvents struct {
+	corev1client.EventInterface
+	gotCtx    context.Context
+	gotCtxErr error
+}
+
+func (e *ctxCapturingEvents) Create(ctx context.Context, event *corev1.Event, opts metav1.CreateOptions) (*corev1.Event, error) {
+	e.gotCtx = ctx
+	e.gotCtxErr = ctx.Err()
+	return e.EventInterface.Create(ctx, event, opts)
+}
+
+// ctxCapturingCoreV1 serves the capturing events client for every
+// namespace, the rest delegates to the embedded interface.
+type ctxCapturingCoreV1 struct {
+	corev1client.CoreV1Interface
+	events corev1client.EventInterface
+}
+
+func (c *ctxCapturingCoreV1) Events(namespace string) corev1client.EventInterface {
+	return c.events
+}
+
+type ctxCapturingClient struct {
+	kclientset.Interface
+	coreV1 *ctxCapturingCoreV1
+}
+
+func (c *ctxCapturingClient) CoreV1() corev1client.CoreV1Interface {
+	return c.coreV1
+}
+
+// TestRecordEventBoundsEventCreation verifies that event creation runs on
+// a context derived from the process context and bounded by a deadline: a
+// slow creation must not stall the watcher goroutine indefinitely.
+func TestRecordEventBoundsEventCreation(t *testing.T) {
+	initial := newReloadTestConfig(denyAllProvider("first"))
+	serverConfig := newReloadTestServer(t, initial)
+	reloader, _ := newReloadTestReloader(t, serverConfig, initial)
+	reloader.eventNamespace = "test"
+
+	capturing := &ctxCapturingEvents{EventInterface: serverConfig.ExtraOAuthConfig.Process.KubeClient.CoreV1().Events("test")}
+	reloader.deps.KubeClient = &ctxCapturingClient{
+		Interface: serverConfig.ExtraOAuthConfig.Process.KubeClient,
+		coreV1:    &ctxCapturingCoreV1{CoreV1Interface: serverConfig.ExtraOAuthConfig.Process.KubeClient.CoreV1(), events: capturing},
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	reloader.runCtx = runCtx
+	cancel()
+	reloader.recordEvent(corev1.EventTypeNormal, "OAuthConfigReloaded", "test message")
+
+	if capturing.gotCtx == nil {
+		t.Fatal("event creation must receive the derived context")
+	}
+	if capturing.gotCtxErr == nil {
+		t.Fatal("event creation must already see the cancelled process context, so a server shutdown cancels a pending creation")
+	}
+	if _, ok := capturing.gotCtx.Deadline(); !ok {
+		t.Fatal("event creation must run on a context with a deadline, so a slow call cannot stall the watcher goroutine")
+	}
+}
+
 func TestConfigReloaderRefusesChangeOutsideOAuthConfig(t *testing.T) {
 	initial := newReloadTestConfig(denyAllProvider("first"))
 	serverConfig := newReloadTestServer(t, initial)
@@ -1705,6 +1799,73 @@ func TestConfigReloaderRecordsRefusedOutcome(t *testing.T) {
 	if !strings.Contains(event.Message, oauthConfigDigest(reloader.current)) {
 		t.Fatal("refusal event message does not carry the serving configuration digest")
 	}
+}
+
+// TestConfigReloaderRecordsRejectedOutcome verifies that a rejected
+// candidate reports itself as a Warning event carrying the serving
+// configuration digest.
+func TestConfigReloaderRecordsRejectedOutcome(t *testing.T) {
+	initial := newReloadTestConfig(denyAllProvider("first"))
+	serverConfig := newReloadTestServer(t, initial)
+	reloader, _ := newReloadTestReloader(t, serverConfig, initial)
+	reloader.eventNamespace = "test"
+
+	// a session secrets rotation to unusable key material fails candidate
+	// construction, so the rejection leaves the serving generation untouched
+	secretsFile := filepath.Join(t.TempDir(), "session-secrets.yaml")
+	updated := newReloadTestConfig(denyAllProvider("first"))
+	updated.OAuthConfig.SessionConfig.SessionSecretsFile = secretsFile
+	writeReloadTestConfig(t, reloader.configPath, updated)
+	writeSessionSecretsFile(t, secretsFile, strings.Repeat("a", 32), strings.Repeat("b", 15))
+	reloadCounterDelta(t, metrics.ConfigReloadRejected, func() {
+		if err := reloader.reload(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	events := reloadTestEvents(t, serverConfig)
+	if len(events) != 1 {
+		t.Fatalf("expected one rejection event, got %d", len(events))
+	}
+	event := events[0]
+	if event.Reason != "OAuthConfigRejected" || event.Type != "Warning" {
+		t.Fatalf("unexpected rejection event %s %s", event.Type, event.Reason)
+	}
+	if !strings.Contains(event.Message, oauthConfigDigest(reloader.current)) {
+		t.Fatal("rejection event message does not carry the serving configuration digest")
+	}
+}
+
+// TestConfigReloaderDecidesWithoutEventSink verifies that a reloader whose
+// process carries no kube client still rejects unusable candidates: a
+// mounted service account alone must not gate the reload decision.
+func TestConfigReloaderDecidesWithoutEventSink(t *testing.T) {
+	deps := &OAuthProcessDependencies{BootstrapUserDataGetter: disabledBootstrapUser{}}
+	secretsFile := filepath.Join(t.TempDir(), "session-secrets.yaml")
+	writeSessionSecretsFile(t, secretsFile, strings.Repeat("a", 32), strings.Repeat("b", 32))
+
+	initial := newReloadTestConfig(denyAllProvider("first"))
+	initial.OAuthConfig.SessionConfig.SessionSecretsFile = secretsFile
+	decoded, err := DecodeOsinServerConfig(serializeReloadTestConfig(t, initial))
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra, err := newExtraOAuthConfig(deps, decoded.OAuthConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConfig := &OAuthServerConfig{ExtraOAuthConfig: *extra}
+	path := filepath.Join(t.TempDir(), "oauth-config.yaml")
+	writeReloadTestConfig(t, path, initial)
+	reloader := NewConfigReloader(path, deps, serverConfig, decoded)
+	reloader.eventNamespace = "test"
+
+	writeSessionSecretsFile(t, secretsFile, strings.Repeat("a", 32), strings.Repeat("b", 15))
+	reloadCounterDelta(t, metrics.ConfigReloadRejected, func() {
+		if err := reloader.reload(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func requestHeaderProvider(name string, requestHeaders ...string) osinv1.IdentityProvider {
