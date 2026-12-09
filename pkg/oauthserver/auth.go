@@ -22,7 +22,6 @@ import (
 	"k8s.io/apiserver/pkg/authentication/request/union"
 	x509request "k8s.io/apiserver/pkg/authentication/request/x509"
 	kuser "k8s.io/apiserver/pkg/authentication/user"
-	"k8s.io/apiserver/pkg/server/dynamiccertificates"
 	ktransport "k8s.io/client-go/transport"
 	"k8s.io/client-go/util/cert"
 	"k8s.io/klog/v2"
@@ -687,21 +686,26 @@ func (c *OAuthServerConfig) getAuthenticationRequestHandler() (authenticator.Req
 				if len(provider.ClientCA) > 0 {
 					caData, err := ioutil.ReadFile(provider.ClientCA)
 					if err != nil {
-						return nil, fmt.Errorf("Error reading %s: %v", provider.ClientCA, err)
+						return nil, fmt.Errorf("Error reading %s: %w", provider.ClientCA, err)
 					}
 					opts := x509request.DefaultVerifyOptions()
 					opts.Roots = x509.NewCertPool()
-					if ok := opts.Roots.AppendCertsFromPEM(caData); !ok {
+					// parse with the same strict parser the TLS controller uses on the
+					// advertised bundle: AppendCertsFromPEM tolerates a malformed
+					// block, so a candidate it accepts could publish a bundle the
+					// TLS controller refuses to serve
+					caCerts, err := cert.ParseCertsPEM(caData)
+					if err != nil {
 						return nil, fmt.Errorf("Error loading certs from %s: %v", provider.ClientCA, err)
 					}
-
-					// we need to add our CA data to secure serving as well to have the OAuth server
-					// advertise them for client auth during TLS handshake
-					caProvider, err := dynamiccertificates.NewStaticCAContent("identity-provider-ca", caData)
-					if err != nil {
-						return nil, fmt.Errorf("error adding certs from %s to secureServing: %v", provider.ClientCA, err)
+					for _, caCert := range caCerts {
+						opts.Roots.AddCert(caCert)
 					}
-					c.GenericConfig.SecureServing.ClientCA = dynamiccertificates.NewUnionCAContentProvider(c.GenericConfig.SecureServing.ClientCA, caProvider)
+
+					// collect the CA for the bundle advertised in the TLS handshake;
+					// it is installed only when the generation is published
+					c.idpClientCAContent = append(c.idpClientCAContent, caData...)
+					c.idpClientCAContent = append(c.idpClientCAContent, '\n')
 
 					authRequestHandler = x509request.NewVerifier(opts, authRequestHandler, sets.NewString(provider.ClientCommonNames...))
 				}

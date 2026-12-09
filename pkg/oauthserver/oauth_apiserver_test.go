@@ -78,6 +78,9 @@ func TestGetEmptySessionSecretsFile(t *testing.T) {
 
 // TestProxyCAIntegration verifies that multiple transports created via
 // transportFor all pick up a proxy CA file rotation.
+// TestProxyCAIntegration verifies that the config constructor registers the
+// proxy CA watcher hook and that multiple transports created via transportFor
+// all pick up a proxy CA file rotation.
 func TestProxyCAIntegration(t *testing.T) {
 	proxyCA1PEM, proxyCA1Cert, proxyCA1Key := generateCA(t)
 	server1Cert := generateServerCert(t, proxyCA1Cert, proxyCA1Key)
@@ -91,16 +94,27 @@ func TestProxyCAIntegration(t *testing.T) {
 	proxyCAFile := filepath.Join(dir, "proxy-ca.pem")
 	writeFile(t, proxyCAFile, proxyCA1PEM)
 
-	c := &OAuthServerConfig{}
-	c.ExtraOAuthConfig.postStartHooks = map[string]genericapiserver.PostStartHookFunc{}
-	if err := configureTransport(&c.ExtraOAuthConfig, proxyCAFile); err != nil {
-		t.Fatalf("configureTransport: %v", err)
+	// build through the real construction path so the wiring the server
+	// performs is what gets tested
+	decoded, err := DecodeOsinServerConfig(serializeReloadTestConfig(t, newReloadTestConfig(denyAllProvider("first"))))
+	if err != nil {
+		t.Fatal(err)
 	}
+	decoded.OAuthConfig.ProxyTrustedCA = proxyCAFile
+	deps := &OAuthProcessDependencies{BootstrapUserDataGetter: disabledBootstrapUser{}}
+	extra, err := newExtraOAuthConfig(deps, decoded.OAuthConfig)
+	if err != nil {
+		t.Fatalf("newExtraOAuthConfig: %v", err)
+	}
+	c := &OAuthServerConfig{ExtraOAuthConfig: *extra}
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	hook := c.ExtraOAuthConfig.postStartHooks["openshift.io-StartProxyCAWatcher"]
+	hook := c.ExtraOAuthConfig.postStartHooks[proxyCAWatcherHookName]
+	if hook == nil {
+		t.Fatal("expected the config constructor to register the proxy CA watcher hook")
+	}
 	if err := hook(genericapiserver.PostStartHookContext{Context: ctx}); err != nil {
 		t.Fatalf("post-start hook: %v", err)
 	}
@@ -144,25 +158,20 @@ func TestProxyCAIntegration(t *testing.T) {
 }
 
 func TestConfigureTransport_NoProxyCA(t *testing.T) {
-	config := &ExtraOAuthConfig{
-		postStartHooks: map[string]genericapiserver.PostStartHookFunc{},
-	}
-	if err := configureTransport(config, ""); err != nil {
+	transport, err := configureTransport("")
+	if err != nil {
 		t.Fatalf("configureTransport: %v", err)
 	}
-	if config.transportBuilderFunc == nil {
-		t.Fatal("expected transportBuilderFunc to be set")
+	if transport.builderFunc == nil {
+		t.Fatal("expected transport builder to be set")
 	}
-	if _, ok := config.postStartHooks["openshift.io-StartProxyCAWatcher"]; ok {
-		t.Fatal("expected no StartProxyCAWatcher hook when proxy CA is empty")
+	if transport.watcherHook != nil {
+		t.Fatal("expected no watcher hook when proxy CA is empty")
 	}
 }
 
 func TestConfigureTransport_ProxyCAFileNotFound(t *testing.T) {
-	config := &ExtraOAuthConfig{
-		postStartHooks: map[string]genericapiserver.PostStartHookFunc{},
-	}
-	if err := configureTransport(config, "/nonexistent/proxy-ca.pem"); err == nil {
+	if _, err := configureTransport("/nonexistent/proxy-ca.pem"); err == nil {
 		t.Fatal("expected error for nonexistent proxy CA file")
 	}
 }

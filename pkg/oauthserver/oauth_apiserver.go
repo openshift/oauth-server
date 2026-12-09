@@ -172,9 +172,9 @@ func newExtraOAuthConfig(deps *OAuthProcessDependencies, oauthConfig osinv1.OAut
 		// we dynamically enable or disable its UI based on the backing secret
 		// this must be the first IDP to make sure that it can handle basic auth challenges first
 		// this mostly avoids weird cases with the allow all IDP
-		if bootstrapUserEnabled, err := deps.BootstrapUserDataGetter.IsEnabled(); err != nil {
+		if enabled, err := bootstrapUserEnabled(deps.BootstrapUserDataGetter); err != nil {
 			return nil, err
-		} else if bootstrapUserEnabled {
+		} else if enabled {
 			oauthConfig.IdentityProviders = append(
 				[]osinv1.IdentityProvider{
 					{
@@ -208,14 +208,21 @@ func newExtraOAuthConfig(deps *OAuthProcessDependencies, oauthConfig osinv1.OAut
 		}
 	}
 
+	transport, err := configureTransport(oauthConfig.ProxyTrustedCA)
+	if err != nil {
+		return nil, err
+	}
+
 	extra := &ExtraOAuthConfig{
 		Process:     deps,
 		Options:     oauthConfig,
 		SessionAuth: sessionAuth,
-	}
 
-	if err := configureTransport(extra, oauthConfig.ProxyTrustedCA); err != nil {
-		return nil, err
+		postStartHooks:       map[string]genericapiserver.PostStartHookFunc{},
+		transportBuilderFunc: transport.builderFunc,
+	}
+	if transport.watcherHook != nil {
+		extra.postStartHooks[proxyCAWatcherHookName] = transport.watcherHook
 	}
 
 	return extra, nil
@@ -229,6 +236,34 @@ func buildSessionAuth(secure bool, config *osinv1.SessionConfig, getter bootstra
 	sessionStore := session.NewStore(config.SessionName, secure, secrets...)
 	sessionAuthenticator := session.NewAuthenticator(sessionStore, time.Duration(config.SessionMaxAgeSeconds)*time.Second)
 	return session.NewBootstrapAuthenticator(sessionAuthenticator, getter, sessionStore), nil
+}
+
+// bootstrapCheckTimeout bounds the bootstrap user check of a candidate.
+// The vendored getter issues its Kubernetes request on context.TODO, so
+// this wrapper is the only deadline the call has: without it one blocked
+// request stalls the watcher goroutine and delays every later reload. A
+// timeout rejects the candidate, so the serving generation keeps deciding.
+// A var so tests can shorten it.
+var bootstrapCheckTimeout = 10 * time.Second
+
+// bootstrapUserEnabled reports whether the bootstrap user is enabled,
+// bounded by bootstrapCheckTimeout.
+func bootstrapUserEnabled(getter bootstrap.BootstrapUserDataGetter) (bool, error) {
+	type result struct {
+		enabled bool
+		err     error
+	}
+	results := make(chan result, 1)
+	go func() {
+		enabled, err := getter.IsEnabled()
+		results <- result{enabled, err}
+	}()
+	select {
+	case r := <-results:
+		return r.enabled, r.err
+	case <-time.After(bootstrapCheckTimeout):
+		return false, fmt.Errorf("bootstrap user check timed out after %s", bootstrapCheckTimeout)
+	}
 }
 
 func getSessionSecrets(filename string) ([][]byte, error) {
@@ -338,49 +373,65 @@ type ExtraOAuthConfig struct {
 	postStartHooks map[string]genericapiserver.PostStartHookFunc
 
 	// transportBuilderFunc creates an http.RoundTripper for outbound IdP requests.
-	// Set at init time by configureTransport: when a proxy CA is configured, it produces
-	// dynamicCARoundTrippers that share a single file watcher; otherwise it produces static transports.
+	// When a proxy CA is configured, it produces dynamicCARoundTrippers that share
+	// a single file watcher; otherwise it produces static transports.
 	transportBuilderFunc func(ca, certFile, keyFile string) (http.RoundTripper, error)
 }
 
-func configureTransport(config *ExtraOAuthConfig, proxyCAFile string) error {
+// transportSetup is the output of configureTransport: the transport builder
+// plus, when a proxy CA is configured, the post-start hook that runs its file
+// watcher. The hook is nil when no proxy CA is set; the caller owns the map
+// it is registered into.
+type transportSetup struct {
+	builderFunc func(ca, certFile, keyFile string) (http.RoundTripper, error)
+	watcherHook genericapiserver.PostStartHookFunc
+}
+
+func configureTransport(proxyCAFile string) (transportSetup, error) {
 	if len(proxyCAFile) == 0 {
-		config.transportBuilderFunc = newStaticRoundTripper
-		return nil
+		return transportSetup{builderFunc: newStaticRoundTripper}, nil
 	}
 
 	proxyCAContent, err := dynamiccertificates.NewDynamicCAContentFromFile("proxy-ca", proxyCAFile)
 	if err != nil {
-		return fmt.Errorf("error loading proxy CA from %q: %w", proxyCAFile, err)
+		return transportSetup{}, fmt.Errorf("error loading proxy CA from %q: %w", proxyCAFile, err)
 	}
 
-	config.transportBuilderFunc = func(ca, certFile, keyFile string) (http.RoundTripper, error) {
-		return newDynamicCARoundTripper(proxyCAContent, ca, certFile, keyFile)
-	}
-	config.postStartHooks[proxyCAWatcherHookName] = func(ctx genericapiserver.PostStartHookContext) error {
-		go proxyCAContent.Run(ctx, 1)
-		return nil
-	}
-	return nil
+	return transportSetup{
+		builderFunc: func(ca, certFile, keyFile string) (http.RoundTripper, error) {
+			return newDynamicCARoundTripper(proxyCAContent, ca, certFile, keyFile)
+		},
+		watcherHook: func(ctx genericapiserver.PostStartHookContext) error {
+			go proxyCAContent.Run(ctx, 1)
+			return nil
+		},
+	}, nil
 }
 
 type OAuthServerConfig struct {
 	GenericConfig    *genericapiserver.RecommendedConfig
 	ExtraOAuthConfig ExtraOAuthConfig
 
-	// oauthHandler holds the swappable OAuth endpoint handler. It is set by
+	// oauthHandler holds the swappable OAuth generation: the mux and its
+	// preserved header list publish together. It is set by
 	// buildHandlerChainForOAuth and survives a configuration reload, because
 	// the surrounding handler chain is process-lifetime.
 	oauthHandler *swappableHandler
 
+	// idpClientCA is the mutable CA bundle installed in secure serving. It
+	// is set by buildHandlerChainForOAuth and survives a configuration
+	// reload: the reloader swaps its content at the publish point.
+	idpClientCA *idpClientCABundle
+
+	// idpClientCAContent is the IdP client CA bundle of the candidate
+	// configuration. WithOAuth collects it during construction; the
+	// publisher installs it in idpClientCA only when the generation is
+	// accepted.
+	idpClientCAContent []byte
+
 	// startingHandler is the handler the generic API server passes to the
 	// OAuth chain. A reload rebuilds the OAuth mux around it.
 	startingHandler http.Handler
-
-	// preservedHeaders is the shared header holder of the chain. It is
-	// process-lifetime and a reload updates it in place, because the Preserve
-	// and Restore middlewares sit outside the swappable OAuth handler.
-	preservedHeaders *headers.PreservedHeaders
 }
 
 // OAuthServer serves non-API endpoints for openshift.
@@ -445,26 +496,32 @@ func (c *OAuthServerConfig) buildHandlerChainForOAuth(startingHandler http.Handl
 		panic(err)
 	}
 
-	// the OAuth endpoints are config-lifetime: the holder lets a reload swap
-	// them without rebuilding the surrounding chain
+	// the OAuth endpoints and their preserved header list are config-lifetime:
+	// the holder publishes both as one generation and a reload swaps that
+	// without rebuilding the surrounding chain
 	c.startingHandler = startingHandler
-	c.oauthHandler = &swappableHandler{handler: oauthHandler}
+	c.oauthHandler = newSwappableHandler(&generation{
+		handler:          oauthHandler,
+		preservedHeaders: headers.List(&c.ExtraOAuthConfig.Options),
+	})
+
+	// the IdP client CA bundle is installed once, before the TLS controller
+	// subscribes: a reload then swaps its content instead of the provider,
+	// which the running controller would never see
+	c.idpClientCA = newIDPClientCABundle(c.GenericConfig.SecureServing.ClientCA)
+	c.idpClientCA.set(c.idpClientCAContent)
+	c.GenericConfig.SecureServing.ClientCA = c.idpClientCA
+
 	handler := http.Handler(c.oauthHandler)
 
-	// the header holder is process-lifetime and shared with the reloader:
-	// the Preserve and Restore middlewares sit outside the swappable OAuth
-	// handler, so a reload updates the list in place instead of rebuilding
-	// the chain around them
-	c.preservedHeaders = headers.NewPreservedHeaders(c.ExtraOAuthConfig.Options)
-
 	// restore the Authorization and any extra provider headers
-	handler = c.preservedHeaders.WithRestore(handler)
+	handler = c.oauthHandler.WithRestore(handler)
 
 	// this is the normal kube handler chain
 	handler = genericapiserver.DefaultBuildHandlerChain(handler, genericConfig)
 
 	// store a copy of the Authorization and any extra provider headers for later use
-	handler = c.preservedHeaders.WithPreserve(handler)
+	handler = c.oauthHandler.WithPreserve(handler)
 
 	// protected endpoints should not be cached
 	handler = headers.WithStandardHeaders(handler)

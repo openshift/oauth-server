@@ -1,6 +1,7 @@
 package oauthserver
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -24,6 +25,7 @@ import (
 	osinv1 "github.com/openshift/api/osin/v1"
 
 	metrics "github.com/openshift/oauth-server/pkg/prometheus"
+	"github.com/openshift/oauth-server/pkg/server/headers"
 	"github.com/openshift/oauth-server/pkg/server/session"
 )
 
@@ -79,6 +81,11 @@ type configReloader struct {
 	// generation. It is cancelled when a new generation replaces the watcher.
 	watcherCtx    context.Context
 	watcherCancel context.CancelFunc
+
+	// overlapServedHook fires after the advertised bundle converged on the
+	// old and the new CA set together, right before the publish. Tests pin
+	// the handoff window with it.
+	overlapServedHook func()
 }
 
 // NewConfigReloader builds the reloader for a running server. The initial
@@ -277,7 +284,7 @@ func (r *configReloader) reload() error {
 
 	// the swap point: past here the new generation is accepted. The old CA
 	// watcher stops, the new one starts scoped to this generation, and the
-	// handler swaps last so a watcher failure cannot desynchronize them.
+	// handler publishes last so a watcher failure cannot desynchronize them.
 	// runCtx is nil only when reload runs outside Run, in tests: the watcher
 	// lifecycle then has no process context to derive from.
 	if r.runCtx != nil {
@@ -296,10 +303,42 @@ func (r *configReloader) reload() error {
 	r.current = newConfig.OAuthConfig
 	r.currentSession = newConfig.OAuthConfig.SessionConfig
 	r.currentSessionAuth = extra.SessionAuth
-	// the header list updates in place before the mux swap: the chain reads
-	// it per request, so at most one in-flight request sees the mismatch
-	r.serverConfig.preservedHeaders.Update(newConfig.OAuthConfig)
-	r.serverConfig.oauthHandler.swap(mux)
+	// the advertised IdP client CA bundle swaps with the generation: a
+	// rejected candidate must leave the advertised CAs untouched. The mux
+	// waits for the handshake to serve the new bundle, so a client
+	// presenting the new IdP CA meets the new handler, not a handshake
+	// still advertising the previous CAs.
+	// the advertised IdP client CA bundle overlaps through the handoff: a
+	// client picks its certificate from the advertised issuers, and while
+	// the old handler still takes requests the list must carry its CA too.
+	// The overlap reaches the handshake first, the publish swaps the
+	// handler, the old CA leaves the list afterwards.
+	newIDP := newServerConfig.idpClientCAContent
+	overlapping := newIDP
+	if oldIDP := r.serverConfig.idpClientCA.currentIDPContent(); len(oldIDP) > 0 && !bytes.Equal(oldIDP, newIDP) {
+		overlapping = bytes.Join([][]byte{bytes.TrimSpace(oldIDP), bytes.TrimSpace(newIDP)}, []byte("\n"))
+	}
+	r.serverConfig.idpClientCA.set(overlapping)
+	if !r.serverConfig.idpClientCA.waitForHandshakeConvergence(overlapping) {
+		// serving must not stall on one slow convergence: the enqueue stays
+		// queued and the controller converges on its own, the window the
+		// wait closes reopens only until it does
+		klog.ErrorS(nil, "secure serving did not converge on the overlapping client CA bundle in time, publishing the handler anyway", "timeout", tlsConvergenceTimeout)
+	}
+	if r.overlapServedHook != nil {
+		r.overlapServedHook()
+	}
+	// the mux and its preserved header list publish as a single generation:
+	// a request in flight keeps the list and the handler it entered with
+	r.serverConfig.oauthHandler.publish(&generation{
+		handler:          mux,
+		preservedHeaders: headers.List(&newConfig.OAuthConfig),
+	})
+	// the old handler took its last request at the publish: the old CA
+	// leaves the advertised list now, the controller drops it on its own
+	// convergence and no client picks a certificate the verifier behind
+	// the handshake no longer accepts
+	r.serverConfig.idpClientCA.set(newIDP)
 
 	metrics.RecordConfigReload(metrics.ConfigReloadApplied)
 	klog.InfoS("oauthConfig reloaded", "path", r.configPath, "digest", newDigest)
